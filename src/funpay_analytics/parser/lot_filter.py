@@ -12,7 +12,14 @@ from funpay_analytics.core import logger, parse_price
 
 
 def get_review_interval(price: float) -> tuple[Decimal, Decimal] | None:
-    """Calculates estimation price window for a completed order review."""
+    """Calculates estimation price window for a completed order review.
+
+    FunPay masks order totals in review cards by rounding to coarse buckets:
+    - >= 2000 (step 1000): +/- 500 window around the rounded bucket;
+    - 1000 boundary: [950, 1500) where 100-step buckets switch to 1000-step;
+    - 100 boundary: [95, 150) where 10-step buckets switch to 100-step;
+    - < 1000 (step 100): +/- 50 window; < 100 (step 10): +/- 5 window.
+    """
     if price <= 0:
         return None
     if price % 1000 == 0 and price >= 2000:

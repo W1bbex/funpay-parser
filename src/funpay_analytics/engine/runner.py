@@ -48,7 +48,11 @@ async def parse_worker(
     atomic_writer: Any = None,
     sleep_fn: Any = None,
 ) -> None:
-    """Async worker processing sellers from the queue with retry tracking and atomic storage."""
+    """Async worker processing sellers from the queue with retry tracking and atomic storage.
+
+    Requires single-event-loop execution: `active_workers`, `library`, `stats`, and `retry_map`
+    are updated synchronously between `await` suspension points without a mutex.
+    """
     effective_base_dir = _resolve_base_dir(base_dir)
     if retry_map is None:
         retry_map = {}
