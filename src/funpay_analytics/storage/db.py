@@ -1,9 +1,13 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
 import glob
 import os
 import sqlite3
-from contextlib import contextmanager
+
 from dotenv import load_dotenv
-from loguru import logger
+from funpay_analytics.core import logger
 
 load_dotenv()
 
@@ -12,7 +16,7 @@ default_db_path = os.path.join(BASE_DIR, 'data', 'analytics.sqlite3')
 DB_PATH = os.environ.get("FUNPAY_DB_PATH", default_db_path)
 MIGRATIONS_DIR = os.path.join(os.path.dirname(__file__), 'migrations')
 
-def get_connection():
+def get_connection() -> sqlite3.Connection:
     active_db_path = os.environ.get("FUNPAY_DB_PATH", DB_PATH)
     db_dir = os.path.dirname(active_db_path)
     if db_dir:
@@ -23,7 +27,7 @@ def get_connection():
     return conn
 
 @contextmanager
-def get_db():
+def get_db() -> Iterator[sqlite3.Connection]:
     conn = get_connection()
     try:
         yield conn
@@ -48,7 +52,7 @@ def _split_sql_statements(sql_script: str) -> list[str]:
     return statements
 
 
-def init_db():
+def init_db() -> None:
     with get_db() as conn:
         conn.execute("PRAGMA journal_mode = WAL;")
         cursor = conn.cursor()
