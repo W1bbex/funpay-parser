@@ -1,18 +1,50 @@
+from __future__ import annotations
+
 import re
 from decimal import Decimal
+from typing import Any
 from bs4 import BeautifulSoup
 from funpayparsers.parsers import ProfilePageParser
 from funpay_analytics.storage.db import get_db
 from funpay_analytics.storage.raw_lake import save_raw_snapshot
 
-def parse_profile(html_content, _external_id=None, profile_data=None):
+_DATA_S_PATTERNS = (
+    re.compile(r'<div[^>]*class="[^"]*tc-price[^"]*"[^>]*data-s="([\d.]+)"'),
+    re.compile(r'<div[^>]*data-s="([\d.]+)"[^>]*class="[^"]*tc-price[^"]*"'),
+    re.compile(r'class="[^"]*tc-price[^"]*"[^>]*data-s="([\d.]+)"'),
+    re.compile(r'data-s="([\d.]+)"[^>]*class="[^"]*tc-price[^"]*"'),
+)
+
+
+def _extract_data_s(raw_source: Any) -> str | None:
+    if not raw_source:
+        return None
+    if hasattr(raw_source, "css_first"):
+        price_node = raw_source.css_first(".tc-price")
+        if price_node and "data-s" in price_node.attributes:
+            val = price_node.attributes.get("data-s")
+            if val is not None:
+                return str(val)
+    raw_source_str = str(raw_source)
+    for pattern in _DATA_S_PATTERNS:
+        match = pattern.search(raw_source_str)
+        if match:
+            return match.group(1)
+    return None
+
+
+def parse_profile(
+    html_content: str,
+    _external_id: str | None = None,
+    profile_data: Any = None,
+) -> tuple[Any, dict[int, str]]:
     if profile_data is None:
         parser = ProfilePageParser(html_content)
         profile_data = parser.parse()
 
     soup = BeautifulSoup(html_content, 'html.parser')
 
-    category_names = {}
+    category_names: dict[int, str] = {}
     for c in soup.select('div.offer-list-title'):
         a_tag = c.find('a')
         if a_tag:
@@ -25,7 +57,7 @@ def parse_profile(html_content, _external_id=None, profile_data=None):
 
     return profile_data, category_names
 
-def import_profile_from_file(file_path):
+def import_profile_from_file(file_path: str) -> tuple[Any, int]:
     with open(file_path, 'rb') as f:
         file_bytes = f.read()
 
@@ -101,23 +133,7 @@ def import_profile_from_file(file_path):
                         if offer.price and offer.price.value is not None:
                             visible_price_minor = int((Decimal(str(offer.price.value)) * Decimal('100')).to_integral_value())
 
-                        data_s_decimal = None
-                        if offer.raw_source:
-                            if hasattr(offer.raw_source, 'css_first'):
-                                price_node = offer.raw_source.css_first('.tc-price')
-                                if price_node and 'data-s' in price_node.attributes:
-                                    data_s_decimal = price_node.attributes.get('data-s')
-                            if not data_s_decimal:
-                                raw_source_str = str(offer.raw_source)
-                                data_s_match = re.search(r'<div[^>]*class="[^"]*tc-price[^"]*"[^>]*data-s="([\d.]+)"', raw_source_str)
-                                if not data_s_match:
-                                    data_s_match = re.search(r'<div[^>]*data-s="([\d.]+)"[^>]*class="[^"]*tc-price[^"]*"', raw_source_str)
-                                if not data_s_match:
-                                    data_s_match = re.search(r'class="[^"]*tc-price[^"]*"[^>]*data-s="([\d.]+)"', raw_source_str)
-                                if not data_s_match:
-                                    data_s_match = re.search(r'data-s="([\d.]+)"[^>]*class="[^"]*tc-price[^"]*"', raw_source_str)
-                                if data_s_decimal is None and data_s_match:
-                                    data_s_decimal = data_s_match.group(1)
+                        data_s_decimal = _extract_data_s(offer.raw_source)
 
                         cursor.execute("SELECT seller_id FROM lots WHERE id=?", (lot_id,))
                         existing_lot = cursor.fetchone()
@@ -150,6 +166,6 @@ def import_profile_from_file(file_path):
             conn.commit()
             return seller_id, inserted_lots
 
-        except Exception as e:
+        except Exception:
             conn.rollback()
-            raise e
+            raise
