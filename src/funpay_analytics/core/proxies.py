@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-import os
+import ipaddress
 import re
 from pathlib import Path
+
+from funpay_analytics.core.fs import resolve_base_dir
 
 IMPERSONATES = ["chrome110", "chrome116", "chrome120", "edge101", "chrome124"]
 
@@ -66,11 +68,51 @@ BROWSER_HEADERS_PROFILES: dict[str, dict[str, str]] = {
 
 
 def _get_default_base_dir() -> str:
-    """Returns project root directory or test-monkeypatched directory."""
-    d = os.path.dirname(os.path.abspath(__file__))
-    if os.path.basename(d) == "core":
-        return os.path.abspath(os.path.join(d, "..", "..", ".."))
-    return d
+    """Returns project root or working directory cleanly across editable and packaged installs."""
+    return str(resolve_base_dir())
+
+
+def _is_valid_port(val: str) -> bool:
+    return val.isascii() and val.isdigit() and 1 <= int(val) <= 65535
+
+
+def _is_ipv4(val: str) -> bool:
+    try:
+        ipaddress.IPv4Address(val)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_hostname(val: str) -> bool:
+    if not val or val.isdigit() or len(val) > 253:
+        return False
+    return bool(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?", val))
+
+
+def _split_four_part_proxy(parts: list[str]) -> tuple[str, str, str, str]:
+    """Disambiguates ip:port:user:pass vs user:pass:ip:port reliably."""
+    p0, p1, p2, p3 = parts
+    # Unambiguous IPv4 + valid port checks first
+    if _is_ipv4(p0) and _is_valid_port(p1):
+        return p0, p1, p2, p3
+    if _is_ipv4(p2) and _is_valid_port(p3):
+        return p2, p3, p0, p1
+    # Hostname (contains dot) + valid port
+    p0_host = "." in p0 and _is_hostname(p0) and _is_valid_port(p1)
+    p2_host = "." in p2 and _is_hostname(p2) and _is_valid_port(p3)
+    if p0_host and not p2_host:
+        return p0, p1, p2, p3
+    if p2_host and not p0_host:
+        return p2, p3, p0, p1
+    # Fallback by valid port position
+    if _is_valid_port(p1) and not _is_valid_port(p3):
+        return p0, p1, p2, p3
+    if _is_valid_port(p3) and not _is_valid_port(p1):
+        return p2, p3, p0, p1
+    if p0_host:
+        return p0, p1, p2, p3
+    return p0, p1, p2, p3
 
 
 def normalize_proxy(line: str) -> str:
@@ -89,17 +131,7 @@ def normalize_proxy(line: str) -> str:
 
     parts = clean.split(":")
     if len(parts) == 4:
-        if parts[3].isdigit() and ("." in parts[2] or "." not in parts[0]):
-            # user:pass:ip:port
-            user, pwd, ip, port = parts[0], parts[1], parts[2], parts[3]
-        elif parts[1].isdigit():
-            # ip:port:user:pass
-            ip, port, user, pwd = parts[0], parts[1], parts[2], parts[3]
-        elif parts[3].isdigit():
-            # user:pass:ip:port
-            user, pwd, ip, port = parts[0], parts[1], parts[2], parts[3]
-        else:
-            ip, port, user, pwd = parts[0], parts[1], parts[2], parts[3]
+        ip, port, user, pwd = _split_four_part_proxy(parts)
         return f"{proto}://{user}:{pwd}@{ip}:{port}"
     elif len(parts) == 2 and not p.startswith(("http://", "https://", "socks")):
         return f"http://{p}"
@@ -178,13 +210,19 @@ def hide_proxy_credentials(url: str | None) -> str:
         return clean.split("@")[-1]
     parts = clean.split(":")
     if len(parts) == 4:
-        if parts[3].isdigit() and ("." in parts[2] or "." not in parts[0]):
-            return f"{parts[2]}:{parts[3]}"
-        elif parts[1].isdigit():
-            return f"{parts[0]}:{parts[1]}"
-        elif parts[3].isdigit():
-            return f"{parts[2]}:{parts[3]}"
+        ip, port, _, _ = _split_four_part_proxy(parts)
+        return f"{ip}:{port}"
     return clean
+
+
+def sanitize_proxy_secrets(text: str, proxy_url: str | None = None) -> str:
+    """Redacts proxy credentials from arbitrary exception or log text."""
+    result = str(text)
+    if proxy_url:
+        masked = hide_proxy_credentials(proxy_url)
+        if proxy_url in result:
+            result = result.replace(proxy_url, masked)
+    return re.sub(r"([a-zA-Z0-9+.-]+://)([^:@/\s]+):([^@/\s]+)@", r"\1***:***@", result)
 
 
 def extract_user_id(val: str | None) -> str | None:
@@ -213,4 +251,5 @@ __all__ = [
     "hide_proxy_credentials",
     "load_proxies",
     "normalize_proxy",
+    "sanitize_proxy_secrets",
 ]

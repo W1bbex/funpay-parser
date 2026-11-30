@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -15,8 +16,18 @@ def _clean_price_string(val: str) -> str:
     if "/" in raw:
         raw = raw.split("/", 1)[0].strip()
 
+    # Reject negative amounts and scientific notation instead of silently mangling digits
+    if re.search(r"(?:^|\s)-\s*\d", raw) or raw.startswith("-"):
+        return ""
+    if re.search(r"\d[eE][+-]?\d", raw):
+        return ""
+
     # Strip currency words, symbols and abbreviations with optional trailing dots
-    raw = re.sub(r"[a-zA-Zа-яА-ЯёЁ₽$€¥]+\.?\s*", "", raw).strip().strip(".,")
+    raw = re.sub(r"[a-zA-Zа-яА-ЯёЁ₽$€¥£₴₸]+\.?\s*", "", raw).strip()
+    # Keep a leading decimal dot like ".50", strip only trailing/edge punctuation
+    raw = raw.strip(" ,").rstrip(".")
+    if raw.startswith(","):
+        raw = raw.lstrip(",")
     if not raw:
         return ""
 
@@ -47,9 +58,13 @@ def _clean_price_string(val: str) -> str:
     cleaned = re.sub(r"[^\d.]", "", raw)
     if not cleaned:
         return ""
+    if cleaned.startswith("."):
+        cleaned = "0" + cleaned
     if cleaned.count(".") > 1:
         parts = cleaned.split(".")
         cleaned = "".join(parts[:-1]) + "." + parts[-1]
+    if cleaned == "." or cleaned.endswith("."):
+        cleaned = cleaned.rstrip(".")
     return cleaned
 
 
@@ -60,18 +75,25 @@ def to_price_minor(price_val: Any) -> int:
     if isinstance(price_val, bool):
         raise ValueError("Цена не может быть boolean")
     if isinstance(price_val, (int, float, Decimal)):
-        val = Decimal(str(price_val))
+        try:
+            val = Decimal(str(price_val))
+        except (InvalidOperation, TypeError, ValueError) as exc:
+            raise ValueError(f"Невозможно преобразовать цену {price_val} в Decimal: {exc}") from exc
+        if not val.is_finite() or val < 0:
+            raise ValueError(f"Некорректное числовое значение цены: {price_val}")
         return int((val * Decimal("100")).to_integral_value())
 
     cleaned = _clean_price_string(str(price_val))
     if not cleaned:
         raise ValueError(f"Некорректная цена: {price_val}")
 
-    match = re.search(r"([\d.]+)", cleaned)
+    match = re.fullmatch(r"\d+(?:\.\d+)?", cleaned)
     if not match:
         raise ValueError(f"Некорректная цена: {price_val}")
     try:
-        val = Decimal(match.group(1))
+        val = Decimal(cleaned)
+        if not val.is_finite() or val < 0:
+            raise ValueError(f"Некорректная цена: {price_val}")
         return int((val * Decimal("100")).to_integral_value())
     except (InvalidOperation, TypeError, ValueError) as exc:
         raise ValueError(f"Невозможно преобразовать цену {price_val} в Decimal: {exc}") from exc
@@ -82,13 +104,15 @@ def parse_price(val: Any) -> float:
     if val is None or isinstance(val, bool):
         return 0.0
     if isinstance(val, (int, float)):
-        return float(val)
+        num = float(val)
+        return num if (math.isfinite(num) and num >= 0) else 0.0
 
     cleaned = _clean_price_string(str(val))
     if not cleaned:
         return 0.0
     try:
-        return float(cleaned)
+        num = float(cleaned)
+        return num if (math.isfinite(num) and num >= 0) else 0.0
     except ValueError:
         return 0.0
 

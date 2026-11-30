@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 from loguru import logger
 
+from funpay_analytics.core.fs import resolve_base_dir
+
 # Format for console logging
 LOG_FORMAT = (
     "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | "
@@ -12,6 +14,9 @@ LOG_FORMAT = (
     "<cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - "
     "<level>{message}</level>"
 )
+
+_CONSOLE_CONFIGURED = False
+_CONFIGURED_LOG_DIRS: set[Path] = set()
 
 
 def is_running_under_pytest() -> bool:
@@ -23,6 +28,18 @@ def is_running_under_pytest() -> bool:
     )
 
 
+def _configure_console_logging() -> None:
+    global _CONSOLE_CONFIGURED
+    if _CONSOLE_CONFIGURED:
+        return
+    try:
+        logger.remove(0)
+    except ValueError:
+        pass
+    logger.add(sys.stdout, format=LOG_FORMAT)
+    _CONSOLE_CONFIGURED = True
+
+
 def setup_file_logging(log_dir: str | Path | None = None) -> None:
     """Configures file sink for Loguru with rotation and retention.
 
@@ -31,15 +48,14 @@ def setup_file_logging(log_dir: str | Path | None = None) -> None:
     if is_running_under_pytest():
         return
 
-    if log_dir is None:
-        # Dynamic anchor: src/funpay_analytics/core/logging.py -> 3 levels up to project root
-        log_dir = Path(__file__).resolve().parents[3] / "logs"
-    else:
-        log_dir = Path(log_dir)
+    resolved_dir = (resolve_base_dir() / "logs") if log_dir is None else Path(log_dir)
+    canonical_dir = resolved_dir.resolve()
+    if canonical_dir in _CONFIGURED_LOG_DIRS:
+        return
 
     try:
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_file = log_dir / "parser.log"
+        resolved_dir.mkdir(parents=True, exist_ok=True)
+        log_file = resolved_dir / "parser.log"
         logger.add(
             str(log_file),
             rotation="10 MB",
@@ -47,13 +63,12 @@ def setup_file_logging(log_dir: str | Path | None = None) -> None:
             compression="zip",
             encoding="utf-8",
         )
+        _CONFIGURED_LOG_DIRS.add(canonical_dir)
     except Exception as exc:
-        sys.stderr.write(f"Warning: Failed to initialize file logger at {log_dir}: {exc}\n")
+        sys.stderr.write(f"Warning: Failed to initialize file logger at {resolved_dir}: {exc}\n")
 
 
-# Base configuration: stdout handler only
-logger.remove()
-logger.add(sys.stdout, format=LOG_FORMAT)
+_configure_console_logging()
 
 # Initialize file logging only when running outside of tests
 if not is_running_under_pytest():

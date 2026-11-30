@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from funpay_analytics.core.fs import atomic_write_json, atomic_write_lines
+from funpay_analytics.core.fs import atomic_write_json, atomic_write_lines, resolve_base_dir
 from funpay_analytics.core.logging import is_running_under_pytest, logger, setup_file_logging
 from funpay_analytics.core.money import parse_price, to_price_minor
 from funpay_analytics.core.proxies import (
@@ -12,6 +12,7 @@ from funpay_analytics.core.proxies import (
     hide_proxy_credentials,
     load_proxies,
     normalize_proxy,
+    sanitize_proxy_secrets,
 )
 
 __all__ = [
@@ -28,6 +29,8 @@ __all__ = [
     "logger",
     "normalize_proxy",
     "parse_price",
+    "resolve_base_dir",
+    "sanitize_proxy_secrets",
     "setup_file_logging",
     "to_price_minor",
 ]

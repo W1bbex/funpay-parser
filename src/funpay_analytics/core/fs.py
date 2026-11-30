@@ -50,4 +50,17 @@ def atomic_write_lines(filepath: str | Path, lines: list[str]) -> bool:
         return False
 
 
-__all__ = ["atomic_write_json", "atomic_write_lines"]
+def resolve_base_dir(base_dir: str | Path | None = None) -> Path:
+    """Resolves the working root directory cleanly across source checkouts and installed packages."""
+    if base_dir:
+        return Path(base_dir)
+    env_dir = os.environ.get("FUNPAY_BASE_DIR")
+    if env_dir:
+        return Path(env_dir).resolve()
+    repo_root = Path(__file__).resolve().parents[3]
+    if (repo_root / "pyproject.toml").is_file() or (repo_root / "main.py").is_file():
+        return repo_root
+    return Path.cwd()
+
+
+__all__ = ["atomic_write_json", "atomic_write_lines", "resolve_base_dir"]
