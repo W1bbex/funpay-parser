@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/Engine-curl--cffi_TLS_Impersonate-orange?style=for-the-badge" alt="curl-cffi" />
   <img src="https://img.shields.io/badge/Network-Async_Proxy_Pool-green?style=for-the-badge" alt="Proxy Pool" />
   <img src="https://img.shields.io/badge/Storage-SQLite_WAL_%2B_SHA--256_Lake-blueviolet?style=for-the-badge" alt="Storage" />
-  <img src="https://img.shields.io/badge/Tests-Pytest_129_Passed-success?style=for-the-badge&logo=pytest" alt="Pytest" />
+  <img src="https://img.shields.io/badge/Tests-Pytest_144_Passed-success?style=for-the-badge&logo=pytest" alt="Pytest" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License" />
 </p>
 
@@ -21,10 +21,10 @@
 | :--- | :--- |
 | **Network & Anti-Detect** | `curl_cffi` (TLS Impersonate: Chrome 120, Chrome 124, Edge 101), HTTP/2 & Akamai Fingerprinting, `asyncio` |
 | **Data Storage & Lake** | **SQLite** (`WAL-mode`, Foreign Keys, версионные SQL-миграции) + неизменяемое **Raw Gzip Data Lake** (`SHA-256` дедупликация) |
-| **Parsing & Normalization** | [`funpayparsers`](https://github.com/funpayhub/funpayparsers) (FunPay Hub), `BeautifulSoup4`, `selectolax`, MIME/MHTML потоковый декодер |
+| **Parsing & Normalization** | [`funpayparsers`](https://github.com/funpayhub/funpayparsers) (FunPay Hub), `BeautifulSoup4`, MIME/MHTML потоковый декодер |
 | **Financial Math Engine** | Интервалы цен через `Decimal`, `Reverse Lot Matching Engine` |
 | **Interactive TUI & Logs** | `Rich` (интерактивные дашборды, таблицы, спиннеры), `Loguru` (ротация логов 10 MB, zip-компрессия, маскирование секретов) |
-| **Quality & Testing** | `pytest` (129 оффлайн-тестов: моки сетевого стека, проверка транзакций, регрессионное покрытие) |
+| **Quality & Testing** | `pytest` (144 оффлайн-теста: моки сетевого стека, проверка транзакций, регрессионное покрытие) |
 
 ---
 
@@ -83,7 +83,7 @@ def get_browser_for_proxy(proxy_url: str) -> str:
 
 ### 4. 💾 Двухуровневое хранилище: SQLite WAL + Raw Gzip Lake
 * **Raw Data Lake (`data/raw/`)**: Импортируемый профиль, список заказов или JSON-срез хешируется по **SHA-256** и атомарно сжимается в `.gz`. Повторные дампы с тем же хешем дедуплицируются на лету.
-* **Реляционное ядро (`SQLite WAL`)**: Схема данных управляется автоматическим мигратором (`001_initial.sql` ➔ `002_stage2.sql` ➔ `003_stage2_update.sql`) и включает таблицы `raw_snapshots`, `sellers`, `lots`, `lot_snapshots`, `reviews`, `own_orders`, `snapshot_candidate_lots`.
+* **Реляционное ядро (`SQLite WAL`)**: Схема данных управляется автоматическим мигратором (`001_initial.sql` ➔ `002_stage2.sql` ➔ `003_stage2_update.sql` ➔ `004_indexes.sql`) и включает таблицы `raw_snapshots`, `sellers`, `lots`, `lot_snapshots`, `reviews`, `own_orders`, `snapshot_candidate_lots`.
 * **Атомарная замена файлов**: Запись снапшотов состояния и JSON-отчётов выполняется через временный дескриптор `.tmp` с атомарной заменой `os.replace()` на уровне ядра ОС.
 
 ---
