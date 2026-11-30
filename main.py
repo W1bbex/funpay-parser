@@ -11,17 +11,29 @@ if sys.platform == "win32":
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")
         import ctypes
+        from ctypes import wintypes
         kernel32 = ctypes.windll.kernel32
+        kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+        kernel32.GetStdHandle.restype = wintypes.HANDLE
+        kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetConsoleMode.restype = wintypes.BOOL
+        kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.SetConsoleMode.restype = wintypes.BOOL
+        invalid_handle = wintypes.HANDLE(-1).value
         for std_id in (-11, -12):  # STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
-            handle = kernel32.GetStdHandle(std_id)
-            mode = ctypes.c_ulong()
-            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-                kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            handle = kernel32.GetStdHandle(wintypes.DWORD(std_id & 0xFFFFFFFF))
+            if handle and handle != invalid_handle:
+                mode = wintypes.DWORD()
+                if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                    kernel32.SetConsoleMode(handle, wintypes.DWORD(mode.value | 0x0004))
     except Exception:
         pass
 
 BASE_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(BASE_DIR))
+SRC_DIR = BASE_DIR / "src"
+for _p in (str(SRC_DIR), str(BASE_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from rich.console import Console
 from rich.panel import Panel
@@ -35,7 +47,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from curl_cffi import requests
-from utils import atomic_write_json, get_browser_for_proxy, extract_user_id, parse_price, load_proxies
+from funpay_analytics.core import get_user_agent_for_browser
+from utils import atomic_write_json, atomic_write_lines, get_browser_for_proxy, extract_user_id, parse_price, load_proxies
 from parser import parse_profile, ping_and_rank, FUNPAY_COOKIES
 import fetch_ids
 
@@ -57,6 +70,16 @@ console = Console(
 async def async_input(prompt_text: str = "") -> str:
     """Non-blocking input wrapper for asyncio event loop."""
     return await asyncio.to_thread(input, prompt_text)
+
+
+async def async_prompt(prompt_text: str, **kwargs) -> str:
+    """Non-blocking Rich Prompt.ask wrapper for asyncio event loop."""
+    return await asyncio.to_thread(Prompt.ask, prompt_text, **kwargs)
+
+
+async def async_confirm(prompt_text: str, **kwargs) -> bool:
+    """Non-blocking Rich Confirm.ask wrapper for asyncio event loop."""
+    return await asyncio.to_thread(Confirm.ask, prompt_text, **kwargs)
 
 
 def show_banner():
@@ -127,7 +150,7 @@ def show_market_analytics():
     try:
         data = json.loads(report_file.read_text(encoding="utf-8"))
     except Exception as e:
-        console.print(f"[bold {FP_WHITE}]❌ Ошибка чтения отчета {report_file.name}: {escape(str(e))}[/bold {FP_WHITE}]")
+        console.print(f"[bold {FP_WHITE}]❌ Ошибка чтения отчета {escape(report_file.name)}: {escape(str(e))}[/bold {FP_WHITE}]")
         input("\nНажмите Enter...")
         return
 
@@ -194,26 +217,30 @@ def show_market_analytics():
 
     top_cats = sorted(categories.items(), key=lambda x: x[1]["earned"], reverse=True)[:12]
     for i, (c_name, c_stats) in enumerate(top_cats, 1):
-        table.add_row(str(i), c_name, f"{c_stats['count']:,}", f"{c_stats['earned']:,.2f} RUB")
+        table.add_row(str(i), escape(str(c_name)), f"{c_stats['count']:,}", f"{c_stats['earned']:,.2f} RUB")
 
     console.print(table)
     input("\nНажмите Enter для возврата в меню...")
+
+def _count_queue_sellers_sync(queue_file: Path) -> int:
+    if not queue_file.exists():
+        return 0
+    with open(queue_file, encoding="utf-8") as f:
+        return len([line for line in f if line.strip() and not line.strip().startswith('#')])
+
 
 async def run_full_pipeline():
     try:
         console.print(f"\n[bold {FP_BLUE}]═══ ПОЛНЫЙ ЦИКЛ ПАРСИНГА РЫНКА (RMTHub ➔ FunPay ➔ Отчет) ═══[/bold {FP_BLUE}]\n")
 
         queue_file = BASE_DIR / "queue.txt"
-        q_count = 0
-        if queue_file.exists():
-            with open(queue_file, encoding="utf-8") as f:
-                q_count = len([line for line in f if line.strip() and not line.strip().startswith('#')])
+        q_count = await asyncio.to_thread(_count_queue_sellers_sync, queue_file)
         has_queue = q_count > 0
         refetch = True
 
         if has_queue:
             console.print(f"[{FP_BLUE}]Найдена готовая очередь:[/{FP_BLUE}] [bold {FP_WHITE}]{q_count}[/bold {FP_WHITE}] [{FP_BLUE}]продавцов в queue.txt[/{FP_BLUE}]")
-            use_existing = Confirm.ask(f"[{FP_WHITE}]Использовать текущую очередь продавцов?[/{FP_WHITE}]", default=True)
+            use_existing = await async_confirm(f"[{FP_WHITE}]Использовать текущую очередь продавцов?[/{FP_WHITE}]", default=True)
             refetch = not use_existing
             reset_queue = not use_existing
         else:
@@ -223,23 +250,29 @@ async def run_full_pipeline():
             failed_file = BASE_DIR / "failed_pages.txt"
             use_failed = False
             if failed_file.exists() and failed_file.stat().st_size > 0:
-                use_failed = Confirm.ask(f"[{FP_WHITE}]Найден файл failed_pages.txt. Перепарсить только упавшие страницы?[/{FP_WHITE}]", default=True)
+                use_failed = await async_confirm(f"[{FP_WHITE}]Найден файл failed_pages.txt. Перепарсить только упавшие страницы?[/{FP_WHITE}]", default=True)
 
             if use_failed:
-                await fetch_ids.main(use_failed_only=True)
+                fetch_ok = await fetch_ids.main(use_failed_only=True)
             else:
                 console.print(f"\n[bold {FP_BLUE}]1. Сбор топа продавцов с RMTHub...[/bold {FP_BLUE}]")
-                target = Prompt.ask(f"[{FP_WHITE}]Сколько топ-продавцов собрать с RMTHub?[/{FP_WHITE}]", default="100")
-                try:
-                    target_count = int(target)
+                target = await async_prompt(f"[{FP_WHITE}]Сколько топ-продавцов собрать с RMTHub?[/{FP_WHITE}]", default="100")
+                target_clean = target.strip()
+                if target_clean.isascii() and target_clean.isdigit():
+                    target_count = int(target_clean)
                     if target_count <= 0:
                         target_count = 100
-                except Exception:
+                else:
                     target_count = 100
 
                 pages = max(1, (target_count + 19) // 20)
                 console.print(f"[{FP_BLUE}]Стягиваем {pages} страниц с rmthub.com...[/{FP_BLUE}]")
-                await fetch_ids.main(target_count=target_count, reset_queue=reset_queue)
+                fetch_ok = await fetch_ids.main(target_count=target_count, reset_queue=reset_queue)
+
+            if fetch_ok is False:
+                console.print("\n[bold red]❌ Сбор очереди с RMTHub завершился с ошибкой. Массовый парсинг отменен.[/bold red]")
+                await async_input("\nНажмите Enter для возврата в меню...")
+                return
 
         console.print(f"\n[bold {FP_BLUE}]2. Запуск массового параллельного парсера FunPay...[/bold {FP_BLUE}]")
         from parser import main_async as run_mass_parser_async
@@ -249,7 +282,7 @@ async def run_full_pipeline():
         else:
             console.print(f"\n[bold {FP_BLUE}]✅ Массовый парсинг завершен! Отчет обновлен в market_report_v2.json[/bold {FP_BLUE}]")
         await async_input("\nНажмите Enter для просмотра аналитики...")
-        show_market_analytics()
+        await asyncio.to_thread(show_market_analytics)
     except (KeyboardInterrupt, asyncio.CancelledError):
         console.print(f"\n[bold {FP_BLUE}][!] Сбор рынка прерван пользователем.[/bold {FP_BLUE}]")
         raise
@@ -257,7 +290,7 @@ async def run_full_pipeline():
 async def run_single_seller_parse():
     try:
         console.print(f"\n[bold {FP_BLUE}]═══ ПАРСИНГ ОДНОГО ПРОДАВЦА ПО ID ═══[/bold {FP_BLUE}]")
-        user_input = Prompt.ask(
+        user_input = await async_prompt(
             f"[bold {FP_WHITE}]Введите ID пользователя FunPay или ссылку на профиль[/bold {FP_WHITE}]",
             default="1804150"
         )
@@ -271,13 +304,14 @@ async def run_single_seller_parse():
             await async_input("\nНажмите Enter для возврата в меню...")
             return
 
-        limit_raw = Prompt.ask(
+        limit_raw = await async_prompt(
             f"[bold {FP_WHITE}]Сколько последних отзывов собрать? ([bold {FP_BLUE}]Enter[/bold {FP_BLUE}] = все, или число, напр. 500)[/bold {FP_WHITE}]",
             default="все"
         )
-        max_reviews = int(limit_raw.strip()) if limit_raw.strip().isdigit() else None
+        limit_clean = limit_raw.strip()
+        max_reviews = int(limit_clean) if (limit_clean.isascii() and limit_clean.isdigit()) else None
 
-        proxies = load_proxies()
+        proxies = await asyncio.to_thread(load_proxies)
         good_path = BASE_DIR / "good_proxies.txt"
         has_good = good_path.exists() and good_path.stat().st_size > 0
         if not has_good:
@@ -297,7 +331,7 @@ async def run_single_seller_parse():
             browser = get_browser_for_proxy(proxy) if proxy else "chrome120"
             proxy_dict = {"http": proxy, "https": proxy} if proxy else None
             headers = {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+                "User-Agent": get_user_agent_for_browser(browser)
             }
             if idx > 0:
                 console.print(f"[{FP_BLUE}]Повтор с резервным прокси ({idx + 1}/{len(proxy_candidates)})...[/{FP_BLUE}]")
@@ -315,7 +349,7 @@ async def run_single_seller_parse():
         elapsed = time.time() - start_time
 
         if not res:
-            console.print(f"[bold {FP_WHITE}]❌ Не удалось спарсить пользователя {user_id}. Проверьте доступность профиля.[/bold {FP_WHITE}]")
+            console.print(f"[bold {FP_WHITE}]❌ Не удалось спарсить пользователя {escape(str(user_id))}. Проверьте доступность профиля.[/bold {FP_WHITE}]")
             await async_input("\nНажмите Enter...")
             return
 
@@ -349,17 +383,18 @@ async def run_single_seller_parse():
             revs = (cat_data.get("reviews") or []) if isinstance(cat_data, dict) else []
             lots = (cat_data.get("candidate_lots") or []) if isinstance(cat_data, dict) else []
             total_sum = sum(parse_price(r.get("price")) for r in revs if isinstance(r, dict))
-            table.add_row(cat_name, str(len(revs)), f"{total_sum:,.2f} RUB", str(len(lots)))
+            table.add_row(escape(str(cat_name)), str(len(revs)), f"{total_sum:,.2f} RUB", str(len(lots)))
 
         console.print(table)
 
         reports_dir = BASE_DIR / "reports_v2"
         reports_dir.mkdir(parents=True, exist_ok=True)
         out_file = str(reports_dir / f"seller_{user_id}.json")
-        if atomic_write_json(out_file, res):
-            console.print(f"[{FP_BLUE}]Отчет сохранен в {out_file}[/{FP_BLUE}]")
+        safe_out_file = escape(out_file)
+        if await asyncio.to_thread(atomic_write_json, out_file, res):
+            console.print(f"[{FP_BLUE}]Отчет сохранен в {safe_out_file}[/{FP_BLUE}]")
         else:
-            console.print(f"[bold red]❌ Не удалось сохранить отчет в {out_file}[/bold red]")
+            console.print(f"[bold red]❌ Не удалось сохранить отчет в {safe_out_file}[/bold red]")
         await async_input("\nНажмите Enter для возврата в меню...")
     except (KeyboardInterrupt, asyncio.CancelledError):
         console.print(f"\n[bold {FP_BLUE}][!] Парсинг продавца прерван пользователем.[/bold {FP_BLUE}]")
@@ -368,12 +403,17 @@ async def run_single_seller_parse():
 async def run_proxy_manager():
     proxy_file = BASE_DIR / "proxies.txt"
     if not proxy_file.exists():
-        proxy_file.write_text("# Формат: ip:port:user:pass ИЛИ ip:port ИЛИ http://user:pass@ip:port\n", encoding="utf-8")
+        await asyncio.to_thread(
+            proxy_file.write_text,
+            "# Формат: ip:port:user:pass ИЛИ ip:port ИЛИ http://user:pass@ip:port\n",
+            encoding="utf-8",
+        )
 
-    proxies = load_proxies()
+    proxies = await asyncio.to_thread(load_proxies)
+    safe_proxy_file = escape(str(proxy_file))
 
     console.print(Panel(
-        f"[{FP_BLUE}]Файл с прокси:[/{FP_BLUE}] [bold {FP_WHITE}]{proxy_file}[/bold {FP_WHITE}]\n"
+        f"[{FP_BLUE}]Файл с прокси:[/{FP_BLUE}] [bold {FP_WHITE}]{safe_proxy_file}[/bold {FP_WHITE}]\n"
         f"[{FP_BLUE}]Загружено в память:[/{FP_BLUE}] [bold {FP_BLUE}]{len(proxies)}[/bold {FP_BLUE}] [{FP_WHITE}]прокси[/{FP_WHITE}]\n\n"
         f"[bold {FP_WHITE}]Поддерживаемые форматы (вставляйте построчно):[/bold {FP_WHITE}]\n"
         f"  [{FP_BLUE}]•[/{FP_BLUE}] [{FP_WHITE}]ip:port:user:pass[/{FP_WHITE}]  [{FP_BLUE}](например: 185.220.101.5:8000:user123:pass123)[/{FP_BLUE}]\n"
@@ -388,7 +428,7 @@ async def run_proxy_manager():
     console.print(f"  [bold {FP_BLUE}]2.[/bold {FP_BLUE}] [bold {FP_WHITE}]📝 Открыть proxies.txt в Блокноте для редактирования[/bold {FP_WHITE}]")
     console.print(f"  [bold {FP_BLUE}]0.[/bold {FP_BLUE}] [{FP_WHITE}]↩ Назад в меню[/{FP_WHITE}]\n")
 
-    choice = Prompt.ask(f"[bold {FP_BLUE}]Ввод[/bold {FP_BLUE}]", choices=["0", "1", "2"], default="1")
+    choice = await async_prompt(f"[bold {FP_BLUE}]Ввод[/bold {FP_BLUE}]", choices=["0", "1", "2"], default="1")
 
     if choice == "2":
         if sys.platform == "win32":
@@ -398,7 +438,7 @@ async def run_proxy_manager():
                 subprocess.Popen(["notepad.exe", str(proxy_file)])
             console.print(f"[bold {FP_BLUE}]Блокнот открыт! Сохраните файл после добавления прокси.[/bold {FP_BLUE}]")
         else:
-            console.print(f"[{FP_WHITE}]Откройте файл: {proxy_file}[/{FP_WHITE}]")
+            console.print(f"[{FP_WHITE}]Откройте файл: {safe_proxy_file}[/{FP_WHITE}]")
         await async_input("\nНажмите Enter после сохранения...")
     elif choice == "1":
         try:
@@ -411,11 +451,12 @@ async def run_proxy_manager():
 
         good_urls = [v['url'] for v in valid if v.get('url')]
         good_file = BASE_DIR / "good_proxies.txt"
-        if good_urls:
-            good_file.write_text("\n".join(good_urls) + "\n", encoding="utf-8")
+        saved_good = await asyncio.to_thread(atomic_write_lines, str(good_file), good_urls)
+        if not saved_good:
+            console.print("[bold red]❌ Не удалось записать good_proxies.txt![/bold red]")
+        elif good_urls:
             console.print(f"\n[bold {FP_BLUE}]✅ Сохранено [bold {FP_WHITE}]{len(good_urls)}[/bold {FP_WHITE}] рабочих прокси в good_proxies.txt[/bold {FP_BLUE}]\n")
         else:
-            good_file.write_text("", encoding="utf-8")
             console.print(f"\n[bold {FP_BLUE}][!] Ни один прокси не ответил. good_proxies.txt очищен.[/bold {FP_BLUE}]\n")
 
         table = Table(
@@ -429,7 +470,7 @@ async def run_proxy_manager():
 
         for i, v in enumerate(valid, 1):
             ping_str = f"{v['ping']:.2f}с" if v['ping'] < 900 else "Локальный IP"
-            table.add_row(str(i), v['name'], ping_str)
+            table.add_row(str(i), escape(str(v['name'])), ping_str)
 
         console.print(table)
         await async_input("\nНажмите Enter для возврата в меню...")
@@ -440,7 +481,7 @@ def main_menu():
             show_banner()
             console.print(f"[bold {FP_WHITE}]Выберите действие:[/bold {FP_WHITE}]\n")
             console.print(f"  [bold {FP_BLUE}]1.[/bold {FP_BLUE}] 🚀 [bold {FP_WHITE}]ЗАПУСК ПОЛНОГО СБОРА РЫНКА[/bold {FP_WHITE}] [{FP_BLUE}](RMTHub Топ ➔ FunPay Отзывы ➔ Отчет)[/{FP_BLUE}]")
-            console.print(f"  [bold {FP_BLUE}]2.[/bold {FP_BLUE}] 📊 [bold {FP_WHITE}]Глобальная аналитика рынка[/bold {FP_WHITE}] [{FP_BLUE}](обороты, топ ниши, 108k+ отзывов)[/{FP_BLUE}]")
+            console.print(f"  [bold {FP_BLUE}]2.[/bold {FP_BLUE}] 📊 [bold {FP_WHITE}]Глобальная аналитика рынка[/bold {FP_WHITE}] [{FP_BLUE}](обороты, топ ниши, сводка отзывов)[/{FP_BLUE}]")
             console.print(f"  [bold {FP_BLUE}]3.[/bold {FP_BLUE}] 🔍 [bold {FP_WHITE}]Быстрый парсинг одного продавца по ID[/bold {FP_WHITE}]")
             console.print(f"  [bold {FP_BLUE}]4.[/bold {FP_BLUE}] 🌐 [bold {FP_WHITE}]Прокси: добавить, открыть файл, проверить пинг[/bold {FP_WHITE}]")
             console.print(f"  [bold {FP_BLUE}]0.[/bold {FP_BLUE}] 🚪 [{FP_WHITE}]Выход[/{FP_WHITE}]\n")

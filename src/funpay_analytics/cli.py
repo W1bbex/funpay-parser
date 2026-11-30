@@ -3,12 +3,20 @@ from __future__ import annotations
 import argparse
 import sys
 
-from funpay_analytics.storage.db import init_db
-import funpay_analytics.normalize.extract_own_orders as extractor
-import funpay_analytics.harvest.json_importer as json_importer
+
+def _configure_stdio_utf8() -> None:
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            reconf = getattr(stream, "reconfigure", None)
+            if callable(reconf):
+                try:
+                    reconf(encoding="utf-8")
+                except Exception:
+                    pass
 
 
 def main() -> None:
+    _configure_stdio_utf8()
     parser = argparse.ArgumentParser(description="FunPay Analytics MVP CLI")
     subparsers = parser.add_subparsers(dest="command")
 
@@ -36,6 +44,8 @@ def main() -> None:
 
     if args.command == "init-db":
         try:
+            from funpay_analytics.storage.db import init_db
+
             init_db()
             print("База данных успешно инициализирована.")
         except Exception as e:
@@ -43,6 +53,8 @@ def main() -> None:
             sys.exit(1)
     elif args.command == "import-own-orders":
         try:
+            import funpay_analytics.normalize.extract_own_orders as extractor
+
             inserted = extractor.import_orders(args.html, allow_partial=args.allow_partial)
             print(f"Импорт завершен. Извлечено/обновлено {inserted} заказов.")
         except Exception as e:
@@ -50,6 +62,8 @@ def main() -> None:
             sys.exit(1)
     elif args.command == "import-seller-json":
         try:
+            import funpay_analytics.harvest.json_importer as json_importer
+
             snapshot_id = json_importer.import_seller_json(args.file)
             print(f"Успешно импортирован snapshot ID {snapshot_id}")
         except Exception as e:

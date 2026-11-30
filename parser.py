@@ -1,10 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import random
 import sys
+from pathlib import Path
 from typing import Any
+
+_ROOT_DIR = Path(__file__).resolve().parent
+_SRC_DIR = _ROOT_DIR / "src"
+for _p in (str(_SRC_DIR), str(_ROOT_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from curl_cffi import requests
 from funpayparsers.parsers.reviews_parser import ReviewsParser
@@ -83,19 +91,26 @@ async def parse_profile(
     user_agent: str | None = None,
     max_reviews: int | None = None,
     reviews_parser_cls: Any = None,
+    raise_not_found: bool = False,
 ) -> dict[str, Any] | None:
     """Facade for parse_profile forwarding mockable ReviewsParser downward."""
     mod = sys.modules.get(__name__)
     if reviews_parser_cls is None:
         reviews_parser_cls = getattr(mod, "ReviewsParser", ReviewsParser)
-    return await _core_parse_profile(
-        client=client,
-        user_id=user_id,
-        proxy=proxy,
-        user_agent=user_agent,
-        max_reviews=max_reviews,
-        reviews_parser_cls=reviews_parser_cls,
-    )
+    kwargs: dict[str, Any] = {
+        "client": client,
+        "user_id": user_id,
+        "proxy": proxy,
+        "user_agent": user_agent,
+        "max_reviews": max_reviews,
+        "reviews_parser_cls": reviews_parser_cls,
+    }
+    try:
+        if "raise_not_found" in inspect.signature(_core_parse_profile).parameters:
+            kwargs["raise_not_found"] = raise_not_found
+    except (TypeError, ValueError):
+        pass
+    return await _core_parse_profile(**kwargs)
 
 
 async def parse_worker(

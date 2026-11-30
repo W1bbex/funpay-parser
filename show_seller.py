@@ -8,12 +8,21 @@ if sys.platform == "win32":
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")
         import ctypes
+        from ctypes import wintypes
         kernel32 = ctypes.windll.kernel32
+        kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+        kernel32.GetStdHandle.restype = wintypes.HANDLE
+        kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetConsoleMode.restype = wintypes.BOOL
+        kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.SetConsoleMode.restype = wintypes.BOOL
+        invalid_handle = wintypes.HANDLE(-1).value
         for std_id in (-11, -12):  # STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
-            handle = kernel32.GetStdHandle(std_id)
-            mode = ctypes.c_ulong()
-            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-                kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            handle = kernel32.GetStdHandle(wintypes.DWORD(std_id & 0xFFFFFFFF))
+            if handle and handle != invalid_handle:
+                mode = wintypes.DWORD()
+                if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                    kernel32.SetConsoleMode(handle, wintypes.DWORD(mode.value | 0x0004))
     except Exception:
         pass
 
@@ -24,6 +33,10 @@ from rich.theme import Theme
 from rich.markup import escape
 
 BASE_DIR = Path(__file__).resolve().parent
+SRC_DIR = BASE_DIR / "src"
+for _p in (str(SRC_DIR), str(BASE_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 FP_BLUE = "#2375B7"
 FP_WHITE = "#FFFFFF"
@@ -57,24 +70,39 @@ def main() -> None:
     from funpay_analytics.models import SellerSummary
     from funpay_analytics.storage.db import get_db
 
-    raw_arg = sys.argv[1] if len(sys.argv) > 1 else "14273448"
-    raw_path = Path(raw_arg)
-
-    if raw_path.is_file() and raw_path.suffix.lower() == ".json":
-        report_file = raw_path
-        seller_id = extract_user_id(raw_arg)
-    else:
-        seller_id = extract_user_id(raw_arg) or "14273448"
-        report_file = BASE_DIR / "reports_v2" / f"seller_{seller_id}.json"
-
     console.print(BANNER)
     console.print(f"[bold {FP_BLUE}]═══ КАРТОЧКА ПРОДАВЦА ═══[/bold {FP_BLUE}]")
+
+    raw_arg = sys.argv[1] if len(sys.argv) > 1 else None
+    prefer_json = False
+
+    if raw_arg is None:
+        seller_id = "14273448"
+        report_file = BASE_DIR / "reports_v2" / f"seller_{seller_id}.json"
+    else:
+        raw_path = Path(raw_arg)
+        is_json_path_arg = raw_path.suffix.lower() == ".json" or "/" in raw_arg or "\\" in raw_arg
+        if is_json_path_arg:
+            if not raw_path.is_file():
+                console.print(f"[bold red]❌ Файл отчета {escape(str(raw_path))} не найден![/bold red]")
+                return
+            report_file = raw_path
+            seller_id = extract_user_id(raw_arg)
+            prefer_json = True
+        else:
+            seller_id = extract_user_id(raw_arg)
+            if not seller_id:
+                console.print(
+                    f"[bold red]❌ Некорректный аргумент {escape(raw_arg)}: укажите числовой ID продавца, URL профиля или путь к .json.[/bold red]"
+                )
+                return
+            report_file = BASE_DIR / "reports_v2" / f"seller_{seller_id}.json"
 
     start_time = time.perf_counter()
     summary: SellerSummary | None = None
 
-    # 1. Попытка загрузить напрямую из SQLite базы данных
-    if seller_id and str(seller_id).isdigit():
+    # 1. Если не передан явный .json-файл, сначала пробуем загрузить из SQLite
+    if not prefer_json and seller_id and seller_id.isascii() and seller_id.isdigit():
         try:
             numeric_id = int(seller_id)
             with get_db() as conn:
@@ -82,31 +110,33 @@ def main() -> None:
         except Exception:
             summary = None
 
-    # 2. Фолбэк на локальный JSON отчет (если нет в БД)
+    # 2. Загрузка из локального JSON отчета (прямой приоритет при .json-аргументе или фолбэк)
     if summary is None and report_file.exists():
         try:
             with open(report_file, encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
                 summary = SellerSummary.from_dict(data)
-                if seller_id and str(seller_id).isdigit():
+                if seller_id and seller_id.isascii() and seller_id.isdigit() and not summary.seller_id:
                     summary.seller_id = int(seller_id)
             else:
                 console.print("[bold red]❌ Некорректный формат отчета (ожидается dict)[/bold red]")
                 return
         except Exception as e:
-            console.print(f"[bold red]❌ Ошибка чтения отчета {report_file.name}: {escape(str(e))}[/bold red]")
+            console.print(f"[bold red]❌ Ошибка чтения отчета {escape(report_file.name)}: {escape(str(e))}[/bold red]")
             return
 
     elapsed = time.perf_counter() - start_time
 
     if summary is None:
         console.print(
-            f"[bold red]Файл отчета {report_file} не найден и продавец ID {seller_id or 'Unknown'} отсутствует в БД![/bold red]"
+            f"[bold red]Файл отчета {escape(str(report_file))} не найден и продавец ID {escape(seller_id or 'Unknown')} отсутствует в БД![/bold red]"
         )
         return
 
     safe_username = escape(str(summary.username))
+    safe_report_name = escape(report_file.name)
+    safe_report_path = escape(str(report_file))
     total_reviews = summary.total_reviews
     categories = summary.categories
 
@@ -117,7 +147,7 @@ def main() -> None:
         f"[{FP_BLUE}]Никнейм:[/{FP_BLUE}] [bold {FP_WHITE}]{safe_username}[/bold {FP_WHITE}] [{FP_BLUE}](ID: {summary.seller_id}){rating_str}[/{FP_BLUE}]\n"
         f"[{FP_BLUE}]Всего отзывов:[/{FP_BLUE}] [bold {FP_BLUE}]{total_reviews:,}[/bold {FP_BLUE}]\n"
         f"[{FP_BLUE}]Категорий с продажами:[/{FP_BLUE}] [bold {FP_BLUE}]{len(categories)}[/bold {FP_BLUE}]\n"
-        f"[{FP_BLUE}]Источник данных:[/{FP_BLUE}] [bold {'#28A745' if summary.source == 'sqlite' else FP_BLUE}]{'SQLite (analytics.sqlite3)' if summary.source == 'sqlite' else report_file.name}[/]",
+        f"[{FP_BLUE}]Источник данных:[/{FP_BLUE}] [bold {'#28A745' if summary.source == 'sqlite' else FP_BLUE}]{'SQLite (analytics.sqlite3)' if summary.source == 'sqlite' else safe_report_name}[/]",
         title=f"[bold {FP_WHITE}]👤 Профиль: {safe_username}[/bold {FP_WHITE}]",
         border_style=FP_BLUE
     ))
@@ -133,13 +163,13 @@ def main() -> None:
     table.add_column("Кандидатов лотов", justify="right", style=f"bold {FP_BLUE}")
 
     for cat in categories:
-        table.add_row(cat.name, f"{cat.review_count:,}", f"{cat.total_rub:,.2f} RUB", str(cat.lot_count))
+        table.add_row(escape(str(cat.name)), f"{cat.review_count:,}", f"{cat.total_rub:,.2f} RUB", str(cat.lot_count))
 
     console.print(table)
     if summary.source == "sqlite":
         console.print(f"[{FP_BLUE}]Данные получены напрямую из SQLite базы данных.[/{FP_BLUE}]\n")
     else:
-        console.print(f"[{FP_BLUE}]Отчет загружен из {report_file}[/{FP_BLUE}]\n")
+        console.print(f"[{FP_BLUE}]Отчет загружен из {safe_report_path}[/{FP_BLUE}]\n")
 
 
 if __name__ == "__main__":

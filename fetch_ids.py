@@ -5,8 +5,16 @@ import math
 import os
 import random
 import re
+import sys
 import threading
+from pathlib import Path
 from typing import Any
+
+_ROOT_DIR = Path(__file__).resolve().parent
+_SRC_DIR = _ROOT_DIR / "src"
+for _p in (str(_SRC_DIR), str(_ROOT_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from bs4 import BeautifulSoup
 from curl_cffi import requests
@@ -16,9 +24,23 @@ from funpay_analytics.core import (
     get_browser_for_proxy,
     load_proxies,
     logger,
+    resolve_base_dir,
+    sanitize_proxy_secrets,
 )
 
 _PROXY_LOCK = threading.Lock()
+_PROXY_DISK_LOCK = threading.Lock()
+
+
+def _pick_proxy(pool: list[str], good_proxies: set[str]) -> str | None:
+    with _PROXY_LOCK:
+        if good_proxies:
+            available_good = [p for p in good_proxies if p in pool]
+            if available_good:
+                return random.choice(available_good)
+        if pool:
+            return random.choice(pool)
+        return None
 
 
 def get_rmthub_proxies(all_proxies: list[str], base_dir: str) -> tuple[list[str], set[str], set[str]]:
@@ -53,71 +75,74 @@ def mark_proxy(
     if not proxy:
         return
 
-    with _PROXY_LOCK:
-        bad_path = os.path.join(base_dir, "bad_rmthub.txt")
-        good_path = os.path.join(base_dir, "good_rmthub.txt")
+    bad_path = os.path.join(base_dir, "bad_rmthub.txt")
+    good_path = os.path.join(base_dir, "good_rmthub.txt")
 
+    with _PROXY_DISK_LOCK:
         if status == "good":
-            was_bad = proxy in bad_proxies
-            if was_bad:
-                updated_bad = sorted(bad_proxies - {proxy})
-                if atomic_write_lines(bad_path, updated_bad):
+            with _PROXY_LOCK:
+                was_bad = proxy in bad_proxies
+                need_good = proxy not in good_proxies
+                snap_bad = sorted(bad_proxies - {proxy}) if was_bad else None
+                snap_good = sorted(good_proxies | {proxy}) if need_good else None
+                if isinstance(proxy_errors, dict):
+                    proxy_errors.pop(proxy, None)
+
+            bad_ok = atomic_write_lines(bad_path, snap_bad) if snap_bad is not None else True
+            good_ok = atomic_write_lines(good_path, snap_good) if snap_good is not None else True
+
+            with _PROXY_LOCK:
+                if snap_bad is not None and bad_ok:
                     bad_proxies.discard(proxy)
-            if proxy not in good_proxies:
-                updated_good = sorted(good_proxies | {proxy})
-                if atomic_write_lines(good_path, updated_good):
+                if snap_good is not None and good_ok:
                     good_proxies.add(proxy)
-            if isinstance(proxy_errors, dict):
-                proxy_errors.pop(proxy, None)
         elif status == "bad":
-            if isinstance(proxy_errors, dict):
-                err_count = proxy_errors.get(proxy, 0) + 1
-                proxy_errors[proxy] = err_count
-                should_ban = permanent or err_count >= 3
-            else:
-                should_ban = True
-
-            if should_ban:
-                # Remove banned proxy from disk cache as well to prevent resurrection
-                if proxy in good_proxies:
-                    updated_good = sorted(good_proxies - {proxy})
-                    if atomic_write_lines(good_path, updated_good):
-                        good_proxies.discard(proxy)
+            with _PROXY_LOCK:
+                if isinstance(proxy_errors, dict):
+                    err_count = proxy_errors.get(proxy, 0) + 1
+                    proxy_errors[proxy] = err_count
+                    should_ban = permanent or err_count >= 3
                 else:
-                    good_proxies.discard(proxy)
+                    should_ban = True
 
+                if not should_ban:
+                    return
+
+                was_good = proxy in good_proxies
+                need_bad = proxy not in bad_proxies
+                snap_good = sorted(good_proxies - {proxy}) if was_good else None
+                snap_bad = sorted(bad_proxies | {proxy}) if need_bad else None
                 if proxy in pool:
                     try:
                         pool.remove(proxy)
                     except ValueError:
                         pass
-                if proxy not in bad_proxies:
-                    updated_bad = sorted(bad_proxies | {proxy})
-                    if atomic_write_lines(bad_path, updated_bad):
-                        bad_proxies.add(proxy)
+
+            good_ok = atomic_write_lines(good_path, snap_good) if snap_good is not None else True
+            bad_ok = atomic_write_lines(bad_path, snap_bad) if snap_bad is not None else True
+
+            with _PROXY_LOCK:
+                if snap_good is not None:
+                    if good_ok:
+                        good_proxies.discard(proxy)
+                else:
+                    good_proxies.discard(proxy)
+                if snap_bad is not None and bad_ok:
+                    bad_proxies.add(proxy)
 
 
-async def fetch_page(
+async def _fetch_page_attempts(
     page: int,
     pool: list[str],
     good_proxies: set[str],
     bad_proxies: set[str],
     base_dir: str,
-    sem: Any = None,
-    proxy_errors: dict[str, int] | None = None,
-    **kwargs: Any,
+    proxy_errors: dict[str, int] | None,
 ) -> list[tuple[str, int]]:
     url = f"https://rmthub.com/ru/funpay?category=top_sellers&filter=all_time&page={page}"
 
     for attempt in range(1, 4):
-        proxy_url = None
-        with _PROXY_LOCK:
-            if good_proxies:
-                available_good = [p for p in good_proxies if p in pool]
-                if available_good:
-                    proxy_url = random.choice(available_good)
-            if not proxy_url and pool:
-                proxy_url = random.choice(pool)
+        proxy_url = await asyncio.to_thread(_pick_proxy, pool, good_proxies)
 
         browser = get_browser_for_proxy(proxy_url) if proxy_url else "chrome120"
         proxies_dict = {"http": proxy_url, "https": proxy_url} if proxy_url else None
@@ -222,12 +247,28 @@ async def fetch_page(
                 await asyncio.to_thread(
                     mark_proxy, proxy_url, "bad", base_dir, good_proxies, bad_proxies, pool, proxy_errors, False
                 )
-            logger.debug(f"Ошибка при загрузке страницы {page} (попытка {attempt}/3): {e}")
+            safe_err = sanitize_proxy_secrets(str(e), proxy_url)
+            logger.debug(f"Ошибка при загрузке страницы {page} (попытка {attempt}/3): {safe_err}")
 
         await asyncio.sleep(0.5)
 
     logger.error(f"❌ Страница {page} не загрузилась после 3 попыток.")
     return []
+
+
+async def fetch_page(
+    page: int,
+    pool: list[str],
+    good_proxies: set[str],
+    bad_proxies: set[str],
+    base_dir: str,
+    sem: Any = None,
+    proxy_errors: dict[str, int] | None = None,
+) -> list[tuple[str, int]]:
+    if sem is not None:
+        async with sem:
+            return await _fetch_page_attempts(page, pool, good_proxies, bad_proxies, base_dir, proxy_errors)
+    return await _fetch_page_attempts(page, pool, good_proxies, bad_proxies, base_dir, proxy_errors)
 
 
 async def worker(
@@ -259,17 +300,21 @@ async def main(
     target_count: int | None = None,
     use_failed_only: bool = False,
     reset_queue: bool = False,
-) -> None:
+    allow_direct_fallback: bool = False,
+    base_dir: str | None = None,
+) -> bool:
     logger.info("=== ЗАПУСК ПАРСИНГА ОЧЕРЕДИ С RMTHUB ===")
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    failed_file = os.path.join(base_dir, "failed_pages.txt")
+    effective_base_dir = base_dir or str(resolve_base_dir())
+    failed_file = os.path.join(effective_base_dir, "failed_pages.txt")
 
     pages_to_load: list[int] = []
 
-    if os.path.exists(failed_file) and (target_count is None or use_failed_only):
+    if use_failed_only and os.path.exists(failed_file):
         with open(failed_file, encoding="utf-8") as f:
-            saved_fails = [int(line.strip()) for line in f if line.strip().isdigit()]
-        if saved_fails and use_failed_only:
+            saved_fails = [
+                int(line.strip()) for line in f if line.strip().isascii() and line.strip().isdigit()
+            ]
+        if saved_fails:
             pages_to_load = saved_fails
             logger.info(f"Будут перепаршены только пропущенные страницы: {pages_to_load}")
 
@@ -279,7 +324,8 @@ async def main(
                 ans = await asyncio.to_thread(
                     input, "Сколько топ-продавцов вы хотите собрать с RMTHub? (Например: 200): "
                 )
-                target_count = int(ans) if ans.strip().isdigit() else 200
+                ans_clean = ans.strip()
+                target_count = int(ans_clean) if (ans_clean.isascii() and ans_clean.isdigit()) else 200
             except Exception:
                 target_count = 200
 
@@ -287,17 +333,24 @@ async def main(
         pages_to_load = list(range(1, pages_to_fetch + 1))
         logger.info(f"Стягиваем {pages_to_fetch} страниц (Топ-{target_count}) в пуле воркеров...")
 
-    all_proxies = load_proxies()
-    pool, good_proxies, bad_proxies = get_rmthub_proxies(all_proxies, base_dir)
+    all_proxies = await asyncio.to_thread(load_proxies, effective_base_dir)
+    pool, good_proxies, bad_proxies = get_rmthub_proxies(all_proxies, effective_base_dir)
+
+    if all_proxies and not pool and not allow_direct_fallback:
+        logger.error(
+            "Все прокси из proxies.txt заблокированы для RMTHub! "
+            "Прямое подключение с локального IP отключено (fail-closed)."
+        )
+        return False
 
     if not pool:
-        logger.warning("Внимание: рабочие прокси не найдены, используем локальный IP.")
+        logger.warning("Внимание: рабочие прокси не найдены, используем локальный IP (1 воркер).")
     else:
         logger.info(
             f"Загружено {len(pool)} прокси ({len(good_proxies)} проверенных для RMTHub). Начинаем сбор..."
         )
 
-    queue_path = os.path.join(base_dir, "queue.txt")
+    queue_path = os.path.join(effective_base_dir, "queue.txt")
 
     all_ids: dict[str, int] = {}
     if not reset_queue and os.path.exists(queue_path):
@@ -307,8 +360,9 @@ async def main(
                 if line_str and not line_str.startswith("#"):
                     parts = line_str.split(":")
                     uid = parts[0].strip()
-                    if uid.isdigit():
-                        count = int(parts[1].strip()) if len(parts) == 2 and parts[1].strip().isdigit() else 0
+                    if uid.isascii() and uid.isdigit():
+                        c_raw = parts[1].strip() if len(parts) == 2 else ""
+                        count = int(c_raw) if (c_raw.isascii() and c_raw.isdigit()) else 0
                         all_ids[uid] = count
 
     queue: asyncio.Queue = asyncio.Queue()
@@ -319,15 +373,22 @@ async def main(
     failed_pages: list[int] = []
     proxy_errors: dict[str, int] = {}
 
-    num_workers = min(15, len(pool) if pool else 5)
+    num_workers = min(15, len(pool)) if pool else 1
     workers = [
         asyncio.create_task(
-            worker(queue, pool, good_proxies, bad_proxies, base_dir, results, failed_pages, proxy_errors)
+            worker(queue, pool, good_proxies, bad_proxies, effective_base_dir, results, failed_pages, proxy_errors)
         )
         for _ in range(num_workers)
     ]
 
-    await asyncio.gather(*workers)
+    try:
+        await asyncio.gather(*workers)
+    except BaseException:
+        for w in workers:
+            if not w.done():
+                w.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        raise
 
     for ids in results:
         for uid, count in ids:
@@ -349,13 +410,18 @@ async def main(
             except OSError:
                 pass
 
+    if not results and failed_pages:
+        logger.error("Ни одна страница RMTHub не загружена! Существующий queue.txt сохранен без изменений.")
+        return False
+
     lines_to_write = [
         f"{uid}:{count}" for uid, count in sorted(all_ids.items(), key=lambda x: x[1], reverse=True)
     ]
     if atomic_write_lines(queue_path, lines_to_write):
         logger.success(f"Сохранено в queue.txt ({len(all_ids)} продавцов)!")
-    else:
-        logger.error(f"Не удалось сохранить очередь в {queue_path}!")
+        return True
+    logger.error(f"Не удалось сохранить очередь в {queue_path}!")
+    return False
 
 
 if __name__ == "__main__":

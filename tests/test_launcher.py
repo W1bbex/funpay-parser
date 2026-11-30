@@ -26,17 +26,25 @@ def test_launcher_installs_own_package_before_opening_menu(tmp_path):
         capture_output=True, text=True, timeout=45,
     )
     assert created.returncode == 0, created.stdout + created.stderr
+    import site
+
+    active_site_dirs = [p for p in site.getsitepackages() if Path(p).resolve() != (repo / "src").resolve()]
     hook_dir = tmp_path / "import_hooks"
     hook_dir.mkdir()
     (hook_dir / "sitecustomize.py").write_text(
         "from pathlib import Path\nimport os, sys\n"
         "hidden = Path(os.environ['HIDDEN_CHECKOUT_SOURCE']).resolve()\n"
-        "sys.path[:] = [p for p in sys.path if Path(p).resolve() != hidden]\n",
+        "sys.path[:] = [p for p in sys.path if Path(p).resolve() != hidden]\n"
+        "for extra_dir in os.environ.get('ACTIVE_SITE_DIRS', '').split(os.pathsep):\n"
+        "    if extra_dir and Path(extra_dir).exists() and extra_dir not in sys.path:\n"
+        "        sys.path.append(extra_dir)\n",
         encoding="utf-8",
     )
     env = {
         **os.environ, "PYTHONPATH": str(hook_dir), "PYTHONUTF8": "1",
-        "HIDDEN_CHECKOUT_SOURCE": str(repo / "src"), "PIP_NO_INDEX": "1",
+        "HIDDEN_CHECKOUT_SOURCE": str(repo / "src"),
+        "ACTIVE_SITE_DIRS": os.pathsep.join(active_site_dirs),
+        "PIP_NO_INDEX": "1",
         "PIP_NO_BUILD_ISOLATION": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1",
     }
     result = subprocess.run(
