@@ -75,8 +75,10 @@ def test_parse_plain_html(tmp_path, monkeypatch):
 def test_parser_lot_price():
     cases = [
         ("1.250.00 \u20bd", 1250.0),
+        ("1,250.50 \u20bd", 1250.50),
         ("1 250,50 \u20bd", 1250.5),
         ("1.250,50 \u20bd", 1250.5),
+        ("99.90 \u20bd", 99.90),
         ("500 \u20bd", 500.0),
         ("0.50 \u20bd", 0.5),
         ("invalid", 0.0),
@@ -89,39 +91,23 @@ def test_parser_lot_price():
         assert parse_lot_price(elem) == expected
 
 
-def test_parse_lot_price_formats():
-    class MockTag:
-        def __init__(self, text):
-            self.text = text
-
-    assert parse_lot_price(MockTag("1,250.50 \u20bd")) == 1250.50
-    assert parse_lot_price(MockTag("1.250,50 \u20bd")) == 1250.50
-    assert parse_lot_price(MockTag("99.90 \u20bd")) == 99.90
-    assert parse_lot_price(MockTag("500 \u20bd")) == 500.0
-
-
 # 4. Proxy credential masking
 def test_hide_proxy_credentials():
     assert hide_proxy_credentials("1.2.3.4:8080:myuser:mypass") == "1.2.3.4:8080"
+    assert hide_proxy_credentials("1.2.3.4:8000:myuser:mypass") == "1.2.3.4:8000"
     assert hide_proxy_credentials("socks5://myuser:mypass@1.2.3.4:8080") == "1.2.3.4:8080"
     assert hide_proxy_credentials("http://user:pass@1.2.3.4:8080") == "1.2.3.4:8080"
     assert hide_proxy_credentials("http://1.2.3.4:8080") == "1.2.3.4:8080"
     assert hide_proxy_credentials("") == "None"
 
 
-def test_hide_proxy_credentials_formats():
-    assert hide_proxy_credentials("http://user:secret@1.2.3.4:8000") == "1.2.3.4:8000"
-    assert hide_proxy_credentials("1.2.3.4:8000:myuser:mypass") == "1.2.3.4:8000"
-
-
 # 5. Load proxies skips comment lines
-def test_load_proxies_comments(tmp_path, monkeypatch):
+def test_load_proxies_comments(tmp_path):
     proxies_content = "# \u0424\u043e\u0440\u043c\u0430\u0442: ip:port:user:pass\n1.2.3.4:8080:u:p\n# \u041a\u043e\u043c\u043c\u0435\u043d\u0442\u0430\u0440\u0438\u0439\n"
     p_file = tmp_path / "proxies.txt"
     p_file.write_text(proxies_content, encoding="utf-8")
 
-    monkeypatch.setattr(os.path, "dirname", lambda x: str(tmp_path))
-    proxies = load_proxies()
+    proxies = load_proxies(base_dir=str(tmp_path))
     assert len(proxies) == 1
     assert "socks5://u:p@1.2.3.4:8080" in proxies
     assert not any("#" in p for p in proxies)
@@ -732,11 +718,16 @@ def test_markup_escape_prevents_rich_errors(tmp_path, monkeypatch):
     for idx, s in enumerate(untrusted_strings, 1):
         report_file = tmp_path / f"seller_{idx}.json"
         report_file.write_text(
-            json.dumps({"username": s, "total_reviews": 1, "categories": {}, "source": "json"}),
+            json.dumps({"username": s, "total_reviews": 1, "categories": {s: {"reviews": [], "candidate_lots": []}}, "source": "json"}),
             encoding="utf-8",
         )
         monkeypatch.setattr("sys.argv", ["show_seller.py", str(report_file)])
         show_seller.main()
+
+    rendered = test_console.file.getvalue()
+    assert rendered
+    for s in untrusted_strings:
+        assert s in rendered
 
 
 def test_mark_proxy_atomic_write_failure_preserves_state(tmp_path, monkeypatch):
@@ -896,12 +887,28 @@ def test_init_db_immediate_transaction(tmp_path, monkeypatch):
     test_db = tmp_path / "test_init_db.sqlite3"
     monkeypatch.setenv("FUNPAY_DB_PATH", str(test_db))
     db_mod.init_db()
-    with db_mod.get_connection() as conn:
+    with db_mod.get_db() as conn:
         tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
         assert "schema_migrations" in tables
         assert "sellers" in tables
         assert "lots" in tables
         assert "raw_snapshots" in tables
+
+    # Verify rollback on broken migration preserves prior schema version
+    broken_mig_dir = tmp_path / "migrations"
+    broken_mig_dir.mkdir()
+    (broken_mig_dir / "001_ok.sql").write_text("CREATE TABLE ok_items (id INTEGER PRIMARY KEY);", encoding="utf-8")
+    (broken_mig_dir / "002_fail.sql").write_text(
+        "CREATE TABLE partial_tbl (id INTEGER PRIMARY KEY); INVALID SQL SYNTAX;", encoding="utf-8"
+    )
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(tmp_path / "rollback_init.sqlite3"))
+    monkeypatch.setattr(db_mod, "MIGRATIONS_DIR", str(broken_mig_dir))
+    with pytest.raises(RuntimeError, match="Migration failed 002_fail.sql"):
+        db_mod.init_db()
+    with db_mod.get_db() as conn:
+        tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+        assert "ok_items" in tables
+        assert "partial_tbl" not in tables
 
 
 def test_raw_lake_save_snapshot_deduplication(tmp_path, monkeypatch):
@@ -951,7 +958,7 @@ def test_json_importer_null_reviews_and_string_lot_id(tmp_path, monkeypatch):
     snapshot_id = import_seller_json(str(json_file))
     assert snapshot_id > 0
 
-    with db_mod.get_connection() as conn:
+    with db_mod.get_db() as conn:
         lot = conn.execute("SELECT id, seller_id FROM lots WHERE id=100500").fetchone()
         assert lot is not None
         assert lot["id"] == 100500
@@ -1271,10 +1278,10 @@ def test_fetch_ids_reset_queue_ignores_existing_queue_file(tmp_path):
     async def _test():
         with patch("fetch_ids.load_proxies", return_value=[]):
             with patch("fetch_ids.fetch_page", new=AsyncMock(return_value=[("12345", 50)])):
-                await fetch_ids.main(target_count=20, reset_queue=True)
+                ok = await fetch_ids.main(target_count=20, reset_queue=True, base_dir=str(tmp_path))
+                assert ok is True
 
-    with patch("fetch_ids.os.path.dirname", return_value=str(tmp_path)):
-        asyncio.run(_test())
+    asyncio.run(_test())
 
     content = q_file.read_text(encoding="utf-8")
     assert "12345:50" in content

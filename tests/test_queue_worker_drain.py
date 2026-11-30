@@ -101,6 +101,7 @@ def test_batch_with_every_seller_failed_is_not_success(tmp_path, monkeypatch):
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(fp_parser, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(fp_parser, "load_proxies", lambda base_dir=None: [])
     (tmp_path / "queue.txt").write_text("12345:1\n", encoding="utf-8")
     monkeypatch.setattr(fp_parser, "parse_profile", AsyncMock(return_value=None))
     monkeypatch.setattr(
@@ -109,7 +110,13 @@ def test_batch_with_every_seller_failed_is_not_success(tmp_path, monkeypatch):
         AsyncMock(return_value=[{"name": "offline", "url": None}]),
     )
     monkeypatch.setattr(fp_parser.random, "uniform", lambda *_: 0)
-    monkeypatch.setattr(fp_parser.asyncio, "sleep", AsyncMock())
+    orig_sleep = asyncio.sleep
+
+    async def fast_worker_sleep(delay):
+        if delay >= 30:
+            await orig_sleep(0.05)
+
+    monkeypatch.setattr(fp_parser.asyncio, "sleep", fast_worker_sleep)
     success = asyncio.run(fp_parser.main_async())
     library = json.loads((tmp_path / "library_v2.json").read_text(encoding="utf-8"))
     assert library["12345"]["status"] == "failed"

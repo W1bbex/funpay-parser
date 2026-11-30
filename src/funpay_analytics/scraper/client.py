@@ -13,6 +13,7 @@ from funpay_analytics.core import (
     get_user_agent_for_browser,
     hide_proxy_credentials,
     logger,
+    sanitize_proxy_secrets,
 )
 
 from funpay_analytics.parser.lot_filter import extract_profile_lots, match_and_filter_lots
@@ -91,6 +92,7 @@ async def fetch_seller_reviews(
     proxy: str | None = None,
     max_reviews: int | None = None,
     reviews_parser_cls: Any = None,
+    raise_not_found: bool = False,
 ) -> tuple[dict[str, list[dict[str, Any]]], int] | None:
     """Performs pagination and collects reviews for the target seller."""
     if reviews_parser_cls is None:
@@ -125,8 +127,15 @@ async def fetch_seller_reviews(
     process_batch(initial_batch.reviews)
     next_id = initial_batch.next_review_id
     page = 2
+    seen_cursors: set[str] = set()
 
     while next_id:
+        cursor_key = str(next_id)
+        if cursor_key in seen_cursors:
+            logger.warning(f"[ID {user_id}] Обнаружен повторяющийся курсор пагинации {cursor_key!r}. Останавливаем сбор.")
+            break
+        seen_cursors.add(cursor_key)
+
         if max_reviews is not None and total_reviews >= max_reviews:
             logger.info(f"[ID {user_id}] Достигнут запрошенный лимит {max_reviews:,} отзывов. Завершаем сбор.")
             break
@@ -160,23 +169,35 @@ async def fetch_seller_reviews(
                 break
             except Exception as e:
                 status_code = _extract_status_code(e)
+                safe_err = sanitize_proxy_secrets(str(e), proxy)
+                if _is_tls_error(e):
+                    logger.error(
+                        f"[ID {user_id}] Ошибка TLS (35) при пагинации на стр {page}: {safe_err}. "
+                        "Требуется рабочий прокси."
+                    )
+                    return None
+                if isinstance(e, ScraperNotFoundError) or status_code == 404:
+                    logger.warning(f"[ID {user_id}] Профиль не найден (404) на стр {page} пагинации.")
+                    if raise_not_found:
+                        raise ScraperNotFoundError() from e
+                    return None
                 if isinstance(e, ScraperRateLimitError) or status_code == 429:
                     if attempt < 3:
                         delay = (attempt + 1) * 15
                         logger.warning(f"[ID {user_id}] Блок 429 на стр {page}. Ждем {delay}с (Попытка {attempt+1}/4)...")
                         await asyncio.sleep(delay)
                     else:
-                        logger.error(f"[ID {user_id}] Исчерпаны попытки пагинации на стр {page} (429): {e}")
+                        logger.error(f"[ID {user_id}] Исчерпаны попытки пагинации на стр {page} (429): {safe_err}")
                         break
                 else:
                     if attempt < 3:
                         delay = (attempt + 1) * 2
                         logger.warning(
-                            f"[ID {user_id}] Временная ошибка пагинации на стр {page} (попытка {attempt+1}/4): {e}. Повтор через {delay}с..."
+                            f"[ID {user_id}] Временная ошибка пагинации на стр {page} (попытка {attempt+1}/4): {safe_err}. Повтор через {delay}с..."
                         )
                         await asyncio.sleep(delay)
                     else:
-                        logger.error(f"[ID {user_id}] Исчерпаны попытки пагинации на стр {page}: {e}")
+                        logger.error(f"[ID {user_id}] Исчерпаны попытки пагинации на стр {page}: {safe_err}")
                         break
 
         if not success:
@@ -209,6 +230,7 @@ async def parse_profile(
     user_agent: str | None = None,
     max_reviews: int | None = None,
     reviews_parser_cls: Any = None,
+    raise_not_found: bool = False,
 ) -> dict[str, Any] | None:
     """Parses full seller profile and associates candidate lots with reviews."""
     if reviews_parser_cls is None:
@@ -244,24 +266,27 @@ async def parse_profile(
             break
         except Exception as e:
             status_code = _extract_status_code(e)
+            safe_err = sanitize_proxy_secrets(str(e), proxy)
             if _is_tls_error(e):
                 logger.error(
-                    f"[ID {user_id}] Ошибка TLS (35): Соединение с FunPay сброшено/заблокировано (ТСПУ / Cloudflare). "
+                    f"[ID {user_id}] Ошибка TLS (35): Соединение с FunPay сброшено/заблокировано (ТСПУ / Cloudflare): {safe_err}. "
                     "Требуется рабочий прокси."
                 )
                 return None
             if isinstance(e, ScraperNotFoundError) or status_code == 404:
                 logger.warning(f"[ID {user_id}] Пользователь не найден (404).")
+                if raise_not_found:
+                    raise ScraperNotFoundError() from e
                 return None
             if attempt < 1:
                 if isinstance(e, ScraperRateLimitError) or status_code == 429:
                     logger.warning(f"[ID {user_id}] Блок 429 на профиле. Пауза 5с перед повтором...")
                     await asyncio.sleep(5.0)
                 else:
-                    logger.warning(f"[ID {user_id}] Временная ошибка доступа ({e}). Повтор через 2с...")
+                    logger.warning(f"[ID {user_id}] Временная ошибка доступа ({safe_err}). Повтор через 2с...")
                     await asyncio.sleep(2.0)
                 continue
-            logger.error(f"[ID {user_id}] Ошибка доступа: {e}")
+            logger.error(f"[ID {user_id}] Ошибка доступа: {safe_err}")
             return None
 
     if not html_text:
@@ -291,6 +316,7 @@ async def parse_profile(
         proxy=proxy,
         max_reviews=max_reviews,
         reviews_parser_cls=reviews_parser_cls,
+        raise_not_found=raise_not_found,
     )
     if review_res is None:
         return None

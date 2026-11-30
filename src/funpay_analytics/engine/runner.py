@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import random
@@ -18,18 +19,19 @@ from funpay_analytics.core import (
     hide_proxy_credentials,
     load_proxies,
     logger,
+    resolve_base_dir,
+    sanitize_proxy_secrets,
 )
 from funpay_analytics.scraper.client import (
     FUNPAY_COOKIES,
+    ScraperNotFoundError,
     parse_profile as default_parse_profile,
 )
 from funpay_analytics.scraper.proxy_pool import ping_and_rank as default_ping_and_rank
 
 
 def _resolve_base_dir(base_dir: str | Path | None = None) -> str:
-    if base_dir:
-        return str(base_dir)
-    return str(Path(__file__).resolve().parents[3])
+    return str(resolve_base_dir(base_dir))
 
 
 async def parse_worker(
@@ -91,10 +93,28 @@ async def parse_worker(
             logger.debug(f"[Воркер {worker_id} | IP: {ip_name}] Взял в работу продавца {user_id}")
             start_time = time.time()
             try:
+                not_found = False
                 try:
-                    res = await profile_parser(client, user_id, proxy=proxy_url, user_agent=ua)
+                    call_kwargs: dict[str, Any] = {"proxy": proxy_url, "user_agent": ua}
+                    try:
+                        if "raise_not_found" in inspect.signature(profile_parser).parameters:
+                            call_kwargs["raise_not_found"] = True
+                    except (TypeError, ValueError):
+                        pass
+                    res = await profile_parser(client, user_id, **call_kwargs)
+                except ScraperNotFoundError:
+                    logger.warning(
+                        f"[Воркер {worker_id} | IP: {ip_name}] Продавец {user_id} не найден (404). Пропускаем."
+                    )
+                    library[user_id] = {"status": "not_found", "error": "not_found_404"}
+                    stats["not_found_count"] = stats.get("not_found_count", 0) + 1
+                    not_found = True
+                    res = None
                 except Exception as e:
-                    logger.error(f"[Воркер {worker_id} | IP: {ip_name}] Неожиданная ошибка при парсинге {user_id}: {e}")
+                    safe_err = sanitize_proxy_secrets(str(e), proxy_url)
+                    logger.error(
+                        f"[Воркер {worker_id} | IP: {ip_name}] Неожиданная ошибка при парсинге {user_id}: {safe_err}"
+                    )
                     res = None
                 elapsed = time.time() - start_time
 
@@ -116,15 +136,15 @@ async def parse_worker(
                         consecutive_errors = 0
                         stats["parsed_count"] = stats.get("parsed_count", 0) + 1
                         stats["total_reviews"] = stats.get("total_reviews", 0) + reviews
-                        p_url = proxy_url if proxy_url else "Локальный IP"
+                        p_key = hide_proxy_credentials(proxy_url) if proxy_url else "Локальный IP"
                         proxy_success = stats.setdefault("proxy_success", {})
-                        proxy_success[p_url] = proxy_success.get(p_url, 0) + 1
+                        proxy_success[p_key] = proxy_success.get(p_key, 0) + 1
                     else:
                         logger.error(
                             f"[Воркер {worker_id} | IP: {ip_name}] Ошибка записи файла отчета reports_v2/seller_{user_id}.json"
                         )
 
-                if not res or not written:
+                if not not_found and (not res or not written):
                     consecutive_errors += 1
                     retries = retry_map.get(user_id, 0) + 1
                     retry_map[user_id] = retries
@@ -180,6 +200,65 @@ async def background_library_saver(
             logger.warning("Фоновое сохранение library_v2.json не удалось.")
 
 
+def _load_and_dedup_queue_sync(queue_path: str) -> tuple[list[dict[str, Any]], bool]:
+    all_sellers_dict: dict[str, int] = {}
+    with open(queue_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split(":")
+            uid = parts[0].strip()
+            if not (uid.isascii() and uid.isdigit()):
+                continue
+            c_raw = parts[1].strip() if len(parts) > 1 else ""
+            count = int(c_raw) if (c_raw.isascii() and c_raw.isdigit()) else 0
+            all_sellers_dict[uid] = count
+
+    all_sellers = [{"uid": u, "count": c} for u, c in all_sellers_dict.items()]
+    write_ok = atomic_write_lines(queue_path, [f"{s['uid']}:{s['count']}" for s in all_sellers])
+    return all_sellers, write_ok
+
+
+def _load_library_sync(library_path: str) -> tuple[dict[str, Any], bool]:
+    if not os.path.exists(library_path):
+        return {}, True
+    try:
+        with open(library_path, encoding="utf-8") as f:
+            loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                raise ValueError(f"Ожидается словарь (dict), получен {type(loaded).__name__}")
+            return loaded, True
+    except json.decoder.JSONDecodeError as e:
+        logger.error(f"Ошибка загрузки library_v2.json: {e}. Создается бэкап и начинается новая база.")
+        os.replace(library_path, library_path + ".bak")
+        return {}, True
+    except Exception as e:
+        logger.error(f"Не удалось безопасно прочитать {library_path}: {e}. Операция остановлена во избежание потери данных.")
+        return {}, False
+
+
+def _collect_market_summary_sync(reports_dir: str) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    cat_counts: dict[str, int] = {}
+    summary: list[dict[str, Any]] = []
+    if not os.path.exists(reports_dir):
+        return summary, cat_counts
+    for file in os.listdir(reports_dir):
+        if file.endswith(".json"):
+            try:
+                with open(os.path.join(reports_dir, file), encoding="utf-8") as f:
+                    res = json.load(f)
+                    if isinstance(res, dict):
+                        for cat, data in (res.get("categories") or {}).items():
+                            cat_c = len((data or {}).get("reviews", []))
+                            cat_counts[cat] = cat_counts.get(cat, 0) + cat_c
+                        summary.append(res)
+            except Exception as e:
+                logger.error(f"Ошибка чтения отчета {file}: {e}")
+    summary.sort(key=lambda x: (x.get("total_reviews") or 0), reverse=True)
+    return summary, cat_counts
+
+
 async def mass_parse(
     library: dict[str, Any],
     stats: dict[str, Any],
@@ -203,24 +282,16 @@ async def mass_parse(
     if proxy_loader is None:
         proxy_loader = load_proxies
 
-    all_sellers_dict: dict[str, int] = {}
-    with open(queue_path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            parts = line.split(":")
-            uid = parts[0].strip()
-            if not uid.isdigit():
-                continue
-            count = int(parts[1].strip()) if len(parts) > 1 and parts[1].strip().isdigit() else 0
-            all_sellers_dict[uid] = count
-
-    all_sellers = [{"uid": u, "count": c} for u, c in all_sellers_dict.items()]
-    atomic_write_lines(queue_path, [f"{s['uid']}:{s['count']}" for s in all_sellers])
+    all_sellers, queue_saved = await asyncio.to_thread(_load_and_dedup_queue_sync, queue_path)
+    if not queue_saved:
+        logger.warning(f"Не удалось перезаписать дедуплицированный {queue_path}.")
 
     logger.info(f"Загружено {len(all_sellers)} продавцов из очереди.")
-    top_ids = [s for s in all_sellers if library.get(str(s["uid"]), {}).get("status") != "completed"]
+    top_ids = [
+        s
+        for s in all_sellers
+        if library.get(str(s["uid"]), {}).get("status") not in ("completed", "not_found")
+    ]
     logger.info(f"К парсингу (осталось): {len(top_ids)} чел.")
 
     if not top_ids:
@@ -232,8 +303,7 @@ async def mass_parse(
     for s in top_ids[:10]:
         logger.info(f"  ID {s['uid']} - {s['count']} отзывов")
 
-    results: list[Any] = []
-    proxy_list = proxy_loader()
+    proxy_list = await asyncio.to_thread(proxy_loader)
 
     available_ips = await ranker(proxy_list)
 
@@ -242,8 +312,7 @@ async def mass_parse(
     for s in top_ids:
         queue.put_nowait(s["uid"])
 
-    save_lock = asyncio.Lock()
-    saver_task = asyncio.create_task(background_library_saver(library, lock=save_lock, base_dir=effective_base_dir))
+    saver_task = asyncio.create_task(background_library_saver(library, base_dir=effective_base_dir))
 
     retry_map: dict[str, int] = {}
     active_workers = [0]
@@ -259,7 +328,7 @@ async def mass_parse(
                 ip_info["name"],
                 ip_info["url"],
                 queue,
-                results,
+                [],
                 library,
                 stats,
                 retry_map,
@@ -271,9 +340,10 @@ async def mass_parse(
 
     try:
         await asyncio.gather(*workers)
-    except (asyncio.CancelledError, KeyboardInterrupt):
+    except BaseException:
         for w in workers:
-            w.cancel()
+            if not w.done():
+                w.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
         raise
     finally:
@@ -282,11 +352,12 @@ async def mass_parse(
             await saver_task
         except asyncio.CancelledError:
             pass
-        async with save_lock:
-            lib_final = library.copy()
-            await asyncio.to_thread(
-                atomic_write_json, os.path.join(effective_base_dir, "library_v2.json"), lib_final
-            )
+        lib_final = library.copy()
+        saved_lib = await asyncio.to_thread(
+            atomic_write_json, os.path.join(effective_base_dir, "library_v2.json"), lib_final
+        )
+        if not saved_lib:
+            logger.error("Не удалось сохранить итоговый library_v2.json!")
 
     if not queue.empty():
         unprocessed = queue.qsize()
@@ -298,7 +369,7 @@ async def mass_parse(
     else:
         stats["unprocessed_count"] = 0
 
-    return results
+    return []
 
 
 async def run_pipeline(
@@ -313,21 +384,9 @@ async def run_pipeline(
     logger.info("=== ЗАПУСК МАССОВОГО ПАРСЕРА ===")
 
     library_path = os.path.join(effective_base_dir, "library_v2.json")
-    library: dict[str, Any] = {}
-    if os.path.exists(library_path):
-        try:
-            with open(library_path, encoding="utf-8") as f:
-                loaded = json.load(f)
-                if not isinstance(loaded, dict):
-                    raise ValueError(f"Ожидается словарь (dict), получен {type(loaded).__name__}")
-                library = loaded
-        except json.decoder.JSONDecodeError as e:
-            logger.error(f"Ошибка загрузки library_v2.json: {e}. Создается бэкап и начинается новая база.")
-            os.replace(library_path, library_path + ".bak")
-            library = {}
-        except Exception as e:
-            logger.error(f"Не удалось безопасно прочитать {library_path}: {e}. Операция остановлена во избежание потери данных.")
-            return False
+    library, loaded_ok = await asyncio.to_thread(_load_library_sync, library_path)
+    if not loaded_ok:
+        return False
 
     stats: dict[str, Any] = {
         "parsed_count": 0,
@@ -339,6 +398,7 @@ async def run_pipeline(
     global_start = time.time()
     interrupted = False
     missing_input = False
+    report_save_failed = False
 
     try:
         mass_res = await mass_parser(library, stats, base_dir=effective_base_dir)
@@ -346,36 +406,28 @@ async def run_pipeline(
             missing_input = True
     except (KeyboardInterrupt, asyncio.CancelledError):
         interrupted = True
-        logger.warning("Парсинг прерван пользователем (Ctrl+C). Прогресс сохранен.")
-        await asyncio.to_thread(atomic_write_json, library_path, library)
+        saved_on_interrupt = await asyncio.to_thread(atomic_write_json, library_path, library)
+        if saved_on_interrupt:
+            logger.warning("Парсинг прерван пользователем (Ctrl+C). Прогресс сохранен.")
+        else:
+            logger.error("Парсинг прерван пользователем (Ctrl+C), но не удалось сохранить library_v2.json!")
+            report_save_failed = True
     finally:
         global_elapsed = time.time() - global_start
         cat_counts: dict[str, int] = {}
 
         reports_dir = os.path.join(effective_base_dir, "reports_v2")
         if not missing_input and os.path.exists(reports_dir):
-            summary = []
-            files = await asyncio.to_thread(os.listdir, reports_dir)
-            for file in files:
-                if file.endswith(".json"):
-                    try:
-                        with open(os.path.join(reports_dir, file), encoding="utf-8") as f:
-                            res = json.load(f)
-                            if isinstance(res, dict):
-                                for cat, data in (res.get("categories") or {}).items():
-                                    cat_c = len((data or {}).get("reviews", []))
-                                    cat_counts[cat] = cat_counts.get(cat, 0) + cat_c
-                                summary.append(res)
-                    except Exception as e:
-                        logger.error(f"Ошибка чтения отчета {file}: {e}")
-
-            summary.sort(key=lambda x: (x.get("total_reviews") or 0), reverse=True)
-            await asyncio.to_thread(
+            summary, cat_counts = await asyncio.to_thread(_collect_market_summary_sync, reports_dir)
+            saved_v2 = await asyncio.to_thread(
                 atomic_write_json, os.path.join(effective_base_dir, "market_report_v2.json"), summary
             )
-            await asyncio.to_thread(
+            saved_v1 = await asyncio.to_thread(
                 atomic_write_json, os.path.join(effective_base_dir, "market_report.json"), summary
             )
+            if not saved_v2 or not saved_v1:
+                logger.error("Ошибка сохранения итоговых файлов отчета market_report*.json!")
+                report_save_failed = True
 
         mins = int(global_elapsed // 60)
         secs = int(global_elapsed % 60)
@@ -404,7 +456,7 @@ async def run_pipeline(
             logger.error(f"Необработанных продавцов (сбой воркеров): {stats['unprocessed_count']}")
         logger.info("========================================")
 
-    if interrupted or missing_input:
+    if interrupted or missing_input or report_save_failed:
         return False
     if stats.get("unprocessed_count", 0) > 0:
         return False
