@@ -33,7 +33,8 @@ queue.txt
 # IDE & Virtual Environments
 .idea/
 .vscode/
-.env
+.env*
+!.env.example
 .venv/
 .pytest_cache/
 .pytest_tmp*
