@@ -122,9 +122,9 @@ def match_and_filter_lots(all_active_lots: list[dict[str, Any]], categories_revi
         for rc in known_review_categories:
             norm_rc = normalize_cat(rc)
             if norm_rc:
-                if norm_rc in sec_norm:
+                if re.search(rf"(?<!\w){re.escape(norm_rc)}(?!\w)", sec_norm):
                     matches.append(rc)
-            elif rc.strip() and rc.strip().casefold() in lot["section"].casefold():
+            elif rc.strip() and rc.strip().casefold() == lot["section"].strip().casefold():
                 matches.append(rc)
 
         if matches:

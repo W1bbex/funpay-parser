@@ -4,9 +4,27 @@ from datetime import datetime, timezone
 from funpay_analytics.core import to_price_minor
 from funpay_analytics.models import CandidateLotDict
 from funpay_analytics.storage.db import get_db
-from funpay_analytics.storage.raw_lake import save_raw_snapshot
+from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_snapshot
 
 _to_price_minor = to_price_minor
+
+
+def _parse_positive_int_id(val: object, field_name: str) -> int:
+    """Strictly parses a positive integer ID, rejecting booleans and non-numeric values."""
+    if isinstance(val, bool):
+        raise ValueError(f"Некорректный {field_name}: boolean не допускается")
+    if isinstance(val, int):
+        parsed = val
+    elif isinstance(val, str):
+        cleaned = val.strip()
+        if not cleaned or not (cleaned.isascii() and cleaned.isdigit()):
+            raise ValueError(f"Некорректный {field_name}: {val}")
+        parsed = int(cleaned)
+    else:
+        raise ValueError(f"Некорректный {field_name}: {val}")
+    if parsed <= 0:
+        raise ValueError(f"Некорректный {field_name}: {val}")
+    return parsed
 
 
 def import_seller_json(file_path):
@@ -19,31 +37,34 @@ def import_seller_json(file_path):
         raise ValueError("Ожидается JSON объект продавца (dict)")
 
     # 1. Валидация в памяти
-    if "schema_version" in data and data["schema_version"] != 2:
+    if "schema_version" in data and (isinstance(data["schema_version"], bool) or data["schema_version"] != 2):
         raise ValueError("Ожидается schema_version == 2")
 
-    seller_id = data.get("seller_id")
-    if not seller_id:
+    raw_seller_id = data.get("seller_id")
+    if raw_seller_id is None or raw_seller_id == "":
         raise ValueError("Отсутствует seller_id")
-    try:
-        seller_id = int(seller_id)
-    except (TypeError, ValueError):
-        raise ValueError(f"Некорректный seller_id: {seller_id}")
+    seller_id = _parse_positive_int_id(raw_seller_id, "seller_id")
 
     username = data.get("username")
-    if not username:
+    if not isinstance(username, str) or not username.strip():
         raise ValueError("Отсутствует username")
+    username = username.strip()
 
-    currency = data.get("currency")
-    if not currency:
+    raw_currency = data.get("currency")
+    if not isinstance(raw_currency, str) or not raw_currency.strip():
         raise ValueError("Отсутствует currency")
+    currency = raw_currency.strip().upper()
+    if currency == "RUR":
+        currency = "RUB"
+    if currency != "RUB":
+        raise ValueError(f"Неподдерживаемая валюта: {raw_currency} (ожидается RUB)")
 
     categories = data.get("categories")
     if not categories or not isinstance(categories, dict):
         raise ValueError("Отсутствует или некорректен объект categories")
 
     collected_at = data.get("collected_at")
-    if not collected_at:
+    if not isinstance(collected_at, str) or not collected_at.strip():
         collected_at = datetime.now(timezone.utc).isoformat()
 
     # Валидация и сбор лотов
@@ -55,24 +76,38 @@ def import_seller_json(file_path):
     parsed_reviews = []
 
     for cat_name, cat_data in categories.items():
+        if not isinstance(cat_name, str) or not cat_name.strip():
+            raise ValueError(f"Некорректное имя категории: {cat_name}")
         if not isinstance(cat_data, dict):
-            continue
-        candidate_lots = cat_data.get("candidate_lots") or []
+            raise ValueError(f"Некорректный формат категории {cat_name}: ожидается dict")
+
+        raw_lots = cat_data.get("candidate_lots")
+        if raw_lots is None:
+            candidate_lots = []
+        elif isinstance(raw_lots, list):
+            candidate_lots = raw_lots
+        else:
+            raise ValueError(f"Поле candidate_lots в категории {cat_name} должно быть списком")
+
         for lot in candidate_lots:
-            lot_id = lot.get("id")
+            if not isinstance(lot, dict):
+                raise ValueError(f"Некорректный формат лота (ожидается dict): {lot}")
+            raw_lot_id = lot.get("id")
             section = lot.get("section")
             title = lot.get("text")
             price_val = lot.get("price")
             stock_val = lot.get("stock") # Can be absent or None
 
-            if lot_id is None or title is None or price_val is None:
+            if raw_lot_id is None or title is None or price_val is None:
                 raise ValueError(f"Некорректный формат лота: {lot}")
+            if not isinstance(title, str):
+                raise ValueError(f"Некорректное название лота: {lot}")
+            if section is not None and not isinstance(section, str):
+                raise ValueError(f"Некорректная секция лота: {lot}")
+            if stock_val is not None and (isinstance(stock_val, bool) or not isinstance(stock_val, int)):
+                raise ValueError(f"Некорректный остаток лота stock: {lot}")
 
-            try:
-                lot_id = int(lot_id)
-            except (TypeError, ValueError):
-                raise ValueError(f"Некорректный ID лота: {lot_id}")
-
+            lot_id = _parse_positive_int_id(raw_lot_id, "ID лота")
             price_minor = _to_price_minor(price_val)
 
             lot_dict: CandidateLotDict = {
@@ -91,30 +126,54 @@ def import_seller_json(file_path):
 
             candidate_links.append((cat_name, lot_id))
 
-        reviews = cat_data.get("reviews") or []
+        raw_reviews = cat_data.get("reviews")
+        if raw_reviews is None:
+            reviews = []
+        elif isinstance(raw_reviews, list):
+            reviews = raw_reviews
+        else:
+            raise ValueError(f"Поле reviews в категории {cat_name} должно быть списком")
+
         for review in reviews:
+            if not isinstance(review, dict):
+                raise ValueError(f"Некорректный формат отзыва (ожидается dict): {review}")
             price_val = review.get("price")
             rating = review.get("rating")
             text_content = review.get("text")
             date_text_raw = review.get("date")
+            seller_reply = review.get("reply")
 
             if price_val is None or text_content is None or date_text_raw is None:
                 raise ValueError(f"Отсутствуют обязательные поля в отзыве: {review}")
             if "rating" not in review:
                 raise ValueError(f"Отсутствует поле rating в отзыве: {review}")
+            if rating is not None and (isinstance(rating, bool) or not isinstance(rating, int)):
+                raise ValueError(f"Некорректный рейтинг отзыва: {review}")
+            if not isinstance(text_content, str) or not isinstance(date_text_raw, str):
+                raise ValueError(f"Некорректные текстовые поля отзыва: {review}")
+            if seller_reply is not None and not isinstance(seller_reply, str):
+                raise ValueError(f"Некорректный ответ продавца в отзыве: {review}")
 
             price_minor = _to_price_minor(price_val)
 
             parsed_reviews.append({
                 "rating": rating,
                 "text_content": text_content,
-                "seller_reply": review.get("reply"),
+                "seller_reply": seller_reply,
                 "date_text_raw": date_text_raw,
                 "category_text": cat_name,
                 "price_minor": price_minor
             })
 
+    raw_total_reviews = data.get("total_reviews")
+    if isinstance(raw_total_reviews, int) and not isinstance(raw_total_reviews, bool) and raw_total_reviews >= 0:
+        reviews_count = raw_total_reviews
+    else:
+        reviews_count = len(parsed_reviews)
+
     # Все валидации пройдены, теперь сохраняем на диск
+    raw_snap_path = get_raw_snapshot_path('seller_snapshot_v2', file_bytes, 'json')
+    raw_existed_before = raw_snap_path.exists()
     content_sha256, compressed_path = save_raw_snapshot('seller_snapshot_v2', str(seller_id), file_bytes, 'json')
 
     with get_db() as conn:
@@ -141,10 +200,13 @@ def import_seller_json(file_path):
 
             # Обновление продавца
             cursor.execute('''
-                INSERT INTO sellers (id, name, last_seen_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET name=excluded.name, last_seen_at=excluded.last_seen_at
-            ''', (seller_id, username, collected_at))
+                INSERT INTO sellers (id, name, reviews_count, last_seen_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name=excluded.name,
+                    reviews_count=excluded.reviews_count,
+                    last_seen_at=excluded.last_seen_at
+            ''', (seller_id, username, reviews_count, collected_at))
 
             # Вставка лотов (уникальных)
             for lot_id, lot_data in parsed_lots.items():
@@ -201,4 +263,9 @@ def import_seller_json(file_path):
 
         except Exception as e:
             conn.rollback()
+            if not raw_existed_before and raw_snap_path.exists():
+                try:
+                    raw_snap_path.unlink()
+                except OSError:
+                    pass
             raise e

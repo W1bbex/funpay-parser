@@ -6,7 +6,7 @@ from typing import Any
 from bs4 import BeautifulSoup
 from funpayparsers.parsers import ProfilePageParser
 from funpay_analytics.storage.db import get_db
-from funpay_analytics.storage.raw_lake import save_raw_snapshot
+from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_snapshot
 
 _DATA_S_PATTERNS = (
     re.compile(r'<div[^>]*class="[^"]*tc-price[^"]*"[^>]*data-s="([\d.]+)"'),
@@ -35,7 +35,6 @@ def _extract_data_s(raw_source: Any) -> str | None:
 
 def parse_profile(
     html_content: str,
-    _external_id: str | None = None,
     profile_data: Any = None,
 ) -> tuple[Any, dict[int, str]]:
     if profile_data is None:
@@ -70,9 +69,11 @@ def import_profile_from_file(file_path: str) -> tuple[Any, int]:
     if not seller_id:
         raise ValueError("Не удалось определить ID продавца из HTML")
 
+    raw_snap_path = get_raw_snapshot_path('profile', file_bytes, 'html')
+    raw_existed_before = raw_snap_path.exists()
     content_sha256, compressed_path = save_raw_snapshot('profile', file_bytes, 'html')
 
-    profile_data, category_names = parse_profile(html_content, str(seller_id), profile_data=profile_data)
+    profile_data, category_names = parse_profile(html_content, profile_data=profile_data)
 
     with get_db() as conn:
         try:
@@ -168,4 +169,9 @@ def import_profile_from_file(file_path: str) -> tuple[Any, int]:
 
         except Exception:
             conn.rollback()
+            if not raw_existed_before and raw_snap_path.exists():
+                try:
+                    raw_snap_path.unlink()
+                except OSError:
+                    pass
             raise

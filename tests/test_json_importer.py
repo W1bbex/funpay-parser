@@ -7,36 +7,12 @@ from funpay_analytics.harvest.json_importer import import_seller_json
 @pytest.fixture(autouse=True)
 def setup_test_env(tmp_path, monkeypatch):
     import funpay_analytics.storage.db as db_module
-    import funpay_analytics.harvest.json_importer as importer_module
 
     # Изоляция SQLite и переменных окружения
     temp_db = str(tmp_path / "test_analytics.sqlite3")
     monkeypatch.setenv("FUNPAY_DB_PATH", temp_db)
     monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(db_module, "DB_PATH", temp_db)
-
-    # Изоляция raw-директории
-    # В json_importer.py путь строится от __file__
-    # Чтобы не патчить os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
-    # мы просто пропатчим функцию save_raw_snapshot
-    original_save = importer_module.save_raw_snapshot
-
-    def mock_save_raw_snapshot(source_type, external_id, content_bytes, extension="json"):
-        import hashlib
-        import gzip
-        content_sha256 = hashlib.sha256(content_bytes).hexdigest()
-        raw_dir = tmp_path / "data" / "raw" / source_type
-        raw_dir.mkdir(parents=True, exist_ok=True)
-        file_name = f"{content_sha256}.{extension}.gz"
-        file_path = raw_dir / file_name
-
-        if not file_path.exists():
-            with gzip.open(file_path, 'wb') as f:
-                f.write(content_bytes)
-
-        return content_sha256, f"data/raw/{source_type}/{file_name}"
-
-    monkeypatch.setattr(importer_module, "save_raw_snapshot", mock_save_raw_snapshot)
 
     init_db()
 
@@ -175,6 +151,11 @@ def test_import_missing_review_field_rolls_back(tmp_path):
     final_files = set(raw_dir.glob("*.gz")) if raw_dir.exists() else set()
     assert initial_files == final_files
 
+    with get_db() as conn:
+        for tbl in ("raw_snapshots", "sellers", "lots", "reviews"):
+            cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+            assert cnt == 0
+
 def test_import_conflicting_lot_data(tmp_path):
     contract_data = get_base_contract()
     contract_data["categories"]["Genshin"]["candidate_lots"][0]["price"] = 999.99
@@ -232,44 +213,43 @@ def test_lot_hijack_prevention(tmp_path):
         import_seller_json(str(test_file))
 
 def test_migration_003_deduplication(tmp_path):
+    from contextlib import closing
     import sqlite3
     db_path = str(tmp_path / "migr_test.sqlite3")
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
+    with closing(sqlite3.connect(db_path)) as conn:
+        cursor = conn.cursor()
 
-    # Применяем 001 и 002
-    base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-    m001 = os.path.join(base_dir, 'src', 'funpay_analytics', 'storage', 'migrations', '001_initial.sql')
-    m002 = os.path.join(base_dir, 'src', 'funpay_analytics', 'storage', 'migrations', '002_stage2.sql')
-    m003 = os.path.join(base_dir, 'src', 'funpay_analytics', 'storage', 'migrations', '003_stage2_update.sql')
+        # Применяем 001 и 002
+        base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+        m001 = os.path.join(base_dir, 'src', 'funpay_analytics', 'storage', 'migrations', '001_initial.sql')
+        m002 = os.path.join(base_dir, 'src', 'funpay_analytics', 'storage', 'migrations', '002_stage2.sql')
+        m003 = os.path.join(base_dir, 'src', 'funpay_analytics', 'storage', 'migrations', '003_stage2_update.sql')
 
-    with open(m001, encoding='utf-8') as f:
-        cursor.executescript(f.read())
-    with open(m002, encoding='utf-8') as f:
-        cursor.executescript(f.read())
+        with open(m001, encoding='utf-8') as f:
+            cursor.executescript(f.read())
+        with open(m002, encoding='utf-8') as f:
+            cursor.executescript(f.read())
 
-    # Вставляем зависимые данные
-    cursor.execute("INSERT INTO raw_snapshots (id, source_type) VALUES (1, 'test')")
-    cursor.execute("INSERT INTO sellers (id, name) VALUES (123, 'test')")
-    cursor.execute("INSERT INTO lots (id, seller_id) VALUES (456, 123)")
+        # Вставляем зависимые данные
+        cursor.execute("INSERT INTO raw_snapshots (id, source_type) VALUES (1, 'test')")
+        cursor.execute("INSERT INTO sellers (id, name) VALUES (123, 'test')")
+        cursor.execute("INSERT INTO lots (id, seller_id) VALUES (456, 123)")
 
-    # Вставляем дубликаты в старую lot_snapshots
-    cursor.execute('''INSERT INTO lot_snapshots (lot_id, seller_id, raw_snapshot_id) VALUES (456, 123, 1)''')
-    cursor.execute('''INSERT INTO lot_snapshots (lot_id, seller_id, raw_snapshot_id) VALUES (456, 123, 1)''')
-    conn.commit()
-
-    cursor.execute("SELECT COUNT(*) FROM lot_snapshots")
-    assert cursor.fetchone()[0] == 2
-
-    # Применяем 003
-    with open(m003, encoding='utf-8') as f:
-        cursor.executescript(f.read())
-
-    cursor.execute("SELECT COUNT(*) FROM lot_snapshots")
-    assert cursor.fetchone()[0] == 1
-
-    # Проверка констрейнта
-    with pytest.raises(sqlite3.IntegrityError):
+        # Вставляем дубликаты в старую lot_snapshots
         cursor.execute('''INSERT INTO lot_snapshots (lot_id, seller_id, raw_snapshot_id) VALUES (456, 123, 1)''')
+        cursor.execute('''INSERT INTO lot_snapshots (lot_id, seller_id, raw_snapshot_id) VALUES (456, 123, 1)''')
+        conn.commit()
 
-    conn.close()
+        cursor.execute("SELECT COUNT(*) FROM lot_snapshots")
+        assert cursor.fetchone()[0] == 2
+
+        # Применяем 003
+        with open(m003, encoding='utf-8') as f:
+            cursor.executescript(f.read())
+
+        cursor.execute("SELECT COUNT(*) FROM lot_snapshots")
+        assert cursor.fetchone()[0] == 1
+
+        # Проверка констрейнта
+        with pytest.raises(sqlite3.IntegrityError):
+            cursor.execute('''INSERT INTO lot_snapshots (lot_id, seller_id, raw_snapshot_id) VALUES (456, 123, 1)''')

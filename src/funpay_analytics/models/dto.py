@@ -70,14 +70,28 @@ class SellerSummary:
         """Constructs a SellerSummary from a report dict (e.g. from JSON)."""
         from funpay_analytics.core import parse_price
 
-        raw_id = data.get("seller_id", 0)
-        try:
-            seller_id = int(raw_id)
-        except (TypeError, ValueError):
-            seller_id = 0
+        if not isinstance(data, dict):
+            raise ValueError(f"Ожидается dict для SellerSummary.from_dict, получен {type(data).__name__}")
 
-        username = str(data.get("username", "Unknown"))
-        total_reviews = int(data.get("total_reviews", 0) or 0)
+        raw_id = data.get("seller_id", 0)
+        if isinstance(raw_id, bool) or raw_id is None:
+            seller_id = 0
+        else:
+            try:
+                seller_id = int(raw_id)
+            except (TypeError, ValueError):
+                seller_id = 0
+
+        raw_username = data.get("username")
+        username = str(raw_username) if raw_username is not None else "Unknown"
+
+        raw_total = data.get("total_reviews")
+        total_reviews = 0
+        if isinstance(raw_total, int) and not isinstance(raw_total, bool):
+            total_reviews = max(0, raw_total)
+        elif isinstance(raw_total, str) and raw_total.strip().isascii() and raw_total.strip().isdigit():
+            total_reviews = int(raw_total.strip())
+
         raw_cats = data.get("categories") or {}
 
         categories: list[CategorySummary] = []
@@ -140,15 +154,21 @@ class SellerSummary:
         rating = float(seller_row[2]) if seller_row[2] is not None else None
         total_reviews = int(seller_row[3]) if seller_row[3] is not None else 0
 
-        # Aggregate reviews from the latest valid review/JSON snapshot
+        # Aggregate reviews from the latest completed/non-empty valid review/JSON snapshot
         cursor.execute(
             """
-            SELECT id
-            FROM raw_snapshots
-            WHERE seller_id = ?
-              AND source_type IN ('seller_snapshot_v2', 'reviews')
-              AND COALESCE(parser_status, 'pending') NOT IN ('failed', 'error')
-            ORDER BY id DESC LIMIT 1
+            SELECT rs.id
+            FROM raw_snapshots rs
+            WHERE rs.seller_id = ?
+              AND rs.source_type IN ('seller_snapshot_v2', 'reviews')
+              AND (
+                  rs.parser_status = 'success'
+                  OR (
+                      COALESCE(rs.parser_status, 'pending') NOT IN ('failed', 'error')
+                      AND EXISTS (SELECT 1 FROM reviews r WHERE r.raw_snapshot_id = rs.id)
+                  )
+              )
+            ORDER BY rs.id DESC LIMIT 1
             """,
             (seller_id,),
         )
@@ -172,14 +192,19 @@ class SellerSummary:
         else:
             cursor.execute(
                 """
-                SELECT category_text, COUNT(*) as rev_c, COALESCE(SUM(price_minor), 0) as sum_minor
-                FROM reviews
-                WHERE seller_id = ?
-                  AND raw_snapshot_id = (
-                      SELECT raw_snapshot_id FROM reviews WHERE seller_id = ? ORDER BY raw_snapshot_id DESC LIMIT 1
+                SELECT r.category_text, COUNT(*) as rev_c, COALESCE(SUM(r.price_minor), 0) as sum_minor
+                FROM reviews r
+                WHERE r.seller_id = ?
+                  AND r.raw_snapshot_id = (
+                      SELECT r2.raw_snapshot_id
+                      FROM reviews r2
+                      JOIN raw_snapshots rs ON rs.id = r2.raw_snapshot_id
+                      WHERE r2.seller_id = ?
+                        AND COALESCE(rs.parser_status, 'pending') NOT IN ('failed', 'error')
+                      ORDER BY r2.raw_snapshot_id DESC LIMIT 1
                   )
-                  AND category_text IS NOT NULL
-                GROUP BY category_text
+                  AND r.category_text IS NOT NULL
+                GROUP BY r.category_text
                 """,
                 (seller_id, seller_id),
             )
@@ -191,12 +216,21 @@ class SellerSummary:
         # Aggregate lots strictly from the latest valid snapshot of the matching type
         cursor.execute(
             """
-            SELECT id, source_type
-            FROM raw_snapshots
-            WHERE seller_id = ?
-              AND source_type IN ('seller_snapshot_v2', 'profile')
-              AND COALESCE(parser_status, 'pending') NOT IN ('failed', 'error')
-            ORDER BY id DESC LIMIT 1
+            SELECT rs.id, rs.source_type
+            FROM raw_snapshots rs
+            WHERE rs.seller_id = ?
+              AND rs.source_type IN ('seller_snapshot_v2', 'profile')
+              AND (
+                  rs.parser_status = 'success'
+                  OR (
+                      COALESCE(rs.parser_status, 'pending') NOT IN ('failed', 'error')
+                      AND (
+                          EXISTS (SELECT 1 FROM snapshot_candidate_lots scl WHERE scl.raw_snapshot_id = rs.id)
+                          OR EXISTS (SELECT 1 FROM lot_snapshots ls WHERE ls.raw_snapshot_id = rs.id)
+                      )
+                  )
+              )
+            ORDER BY rs.id DESC LIMIT 1
             """,
             (seller_id,),
         )
@@ -222,7 +256,7 @@ class SellerSummary:
                     FROM lot_snapshots ls
                     WHERE ls.seller_id = ?
                       AND ls.raw_snapshot_id = ?
-                    GROUP BY ls.native_section_name
+                    GROUP BY COALESCE(ls.native_section_name, 'Unknown')
                     """,
                     (seller_id, latest_snap_id),
                 )

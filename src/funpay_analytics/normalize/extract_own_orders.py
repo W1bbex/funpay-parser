@@ -2,9 +2,9 @@ import email
 import email.policy
 import os
 import re
-from decimal import Decimal, ROUND_HALF_UP
 from bs4 import BeautifulSoup
 
+from funpay_analytics.core import to_price_minor
 from funpay_analytics.storage.db import get_db
 from funpay_analytics.storage.raw_lake import save_raw_snapshot
 
@@ -104,29 +104,10 @@ def extract_orders(soup):
         if price_div:
             raw_text = price_div.text.replace('\xa0', ' ').strip()
             currency, currency_error = _detect_currency(raw_text)
-            raw_num = re.sub(r'[a-zA-Zа-яА-ЯёЁ]+\.?\s*', '', raw_text).strip()
-            s_cleaned = re.sub(r'[^\d.,]', '', raw_num).strip('.,')
-            if s_cleaned:
-                if ',' in s_cleaned and '.' in s_cleaned:
-                    if s_cleaned.rfind('.') > s_cleaned.rfind(','):
-                        s_cleaned = s_cleaned.replace(',', '')
-                    else:
-                        s_cleaned = s_cleaned.replace('.', '').replace(',', '.')
-                elif ',' in s_cleaned:
-                    if re.search(r"^\d{1,3}(?:,\d{3})+$", s_cleaned):
-                        s_cleaned = s_cleaned.replace(',', '')
-                    else:
-                        s_cleaned = s_cleaned.replace(',', '.')
-                elif '.' in s_cleaned:
-                    if s_cleaned.count('.') > 1:
-                        s_cleaned = s_cleaned.replace('.', '')
-                match = re.search(r'([\d.]+)', s_cleaned)
-                if match:
-                    try:
-                        price_val = Decimal(match.group(1))
-                        real_price_minor = int((price_val * Decimal('100')).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
-                    except Exception:
-                        pass
+            try:
+                real_price_minor = to_price_minor(raw_text)
+            except ValueError:
+                real_price_minor = None
 
         # Парсим название лота и категорию
         title = None
