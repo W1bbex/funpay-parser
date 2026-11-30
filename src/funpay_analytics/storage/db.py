@@ -17,14 +17,18 @@ DB_PATH = os.environ.get("FUNPAY_DB_PATH", default_db_path)
 MIGRATIONS_DIR = os.path.join(os.path.dirname(__file__), 'migrations')
 
 def get_connection() -> sqlite3.Connection:
-    active_db_path = os.environ.get("FUNPAY_DB_PATH", DB_PATH)
+    active_db_path = os.environ.get("FUNPAY_DB_PATH") or DB_PATH
     db_dir = os.path.dirname(active_db_path)
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
     conn = sqlite3.connect(active_db_path, timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 @contextmanager
 def get_db() -> Iterator[sqlite3.Connection]:
@@ -37,17 +41,92 @@ def get_db() -> Iterator[sqlite3.Connection]:
 def _split_sql_statements(sql_script: str) -> list[str]:
     statements: list[str] = []
     buffer: list[str] = []
-    for line in sql_script.splitlines(keepends=True):
-        stripped = line.strip()
-        if not buffer and (not stripped or stripped.startswith("--")):
+    in_single = False
+    in_double = False
+    in_line_comment = False
+    in_block_comment = False
+    i = 0
+    n = len(sql_script)
+
+    while i < n:
+        ch = sql_script[i]
+        nxt = sql_script[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            buffer.append(ch)
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
             continue
-        buffer.append(line)
-        candidate = "".join(buffer).strip()
-        if candidate and sqlite3.complete_statement(candidate):
-            statements.append(candidate)
-            buffer.clear()
+
+        if in_block_comment:
+            buffer.append(ch)
+            if ch == "*" and nxt == "/":
+                buffer.append(nxt)
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if in_single:
+            buffer.append(ch)
+            if ch == "'" and nxt == "'":
+                buffer.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+
+        if in_double:
+            buffer.append(ch)
+            if ch == '"' and nxt == '"':
+                buffer.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        if ch == "-" and nxt == "-":
+            buffer.append(ch)
+            buffer.append(nxt)
+            in_line_comment = True
+            i += 2
+            continue
+
+        if ch == "/" and nxt == "*":
+            buffer.append(ch)
+            buffer.append(nxt)
+            in_block_comment = True
+            i += 2
+            continue
+
+        if ch == "'":
+            in_single = True
+            buffer.append(ch)
+            i += 1
+            continue
+
+        if ch == '"':
+            in_double = True
+            buffer.append(ch)
+            i += 1
+            continue
+
+        buffer.append(ch)
+        if ch == ";":
+            candidate = "".join(buffer).strip()
+            if candidate and sqlite3.complete_statement(candidate):
+                statements.append(candidate)
+                buffer.clear()
+        i += 1
+
     remainder = "".join(buffer).strip()
-    if remainder:
+    if remainder and not all(ln.strip().startswith("--") or not ln.strip() for ln in remainder.splitlines()):
         statements.append(remainder)
     return statements
 

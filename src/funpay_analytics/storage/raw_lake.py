@@ -42,16 +42,22 @@ def save_raw_snapshot(
     Signature B: save_raw_snapshot(source_type, content, extension="html", _external_id=None)
     """
     is_sig_a = False
-    if arg4 is not None and isinstance(arg2, (str, int)):
+    if arg4 is not None:
         is_sig_a = True
+    elif isinstance(arg2, (bytes, bytearray)):
+        is_sig_a = False
     elif isinstance(arg3, (bytes, bytearray)):
         is_sig_a = True
-    elif isinstance(arg3, str) and (len(arg3) > 15 or "\n" in arg3 or "{" in arg3 or "<" in arg3):
-        is_sig_a = True
+    elif isinstance(arg2, str) and isinstance(arg3, str):
+        # In Signature B, arg3 is strictly a file extension token (e.g. "json", "html", "mhtml").
+        is_ext_token = bool(re.fullmatch(r"\.?[a-zA-Z0-9]{1,8}", arg3))
+        is_sig_a = not is_ext_token
+    elif arg2 is not None and not isinstance(arg2, (str, bytes, bytearray)):
+        is_sig_a = False
 
     _external_id: str | None
     if is_sig_a:
-        _external_id = str(arg2)
+        _external_id = str(arg2) if arg2 is not None else None
         raw_content = arg3
         extension = str(arg4) if arg4 is not None else "json"
     else:
@@ -64,7 +70,7 @@ def save_raw_snapshot(
     elif isinstance(raw_content, (bytes, bytearray)):
         content_bytes = bytes(raw_content)
     else:
-        content_bytes = b""
+        raise TypeError(f"Unsupported raw snapshot content type: {type(raw_content).__name__}")
 
     safe_source = _sanitize_path_component(source_type, default="misc")
     safe_ext = _sanitize_ext(extension, default="bin")
@@ -99,4 +105,18 @@ def save_raw_snapshot(
     return content_sha256, compressed_path_relative
 
 
-__all__ = ["get_data_dir", "save_raw_snapshot"]
+def get_raw_snapshot_path(source_type: str, content: str | bytes | bytearray, extension: str = "json") -> Path:
+    """Computes the deterministic raw snapshot path for given source_type, content, and extension."""
+    if isinstance(content, str):
+        content_bytes = content.encode("utf-8")
+    elif isinstance(content, (bytes, bytearray)):
+        content_bytes = bytes(content)
+    else:
+        raise TypeError(f"Unsupported raw snapshot content type: {type(content).__name__}")
+    safe_source = _sanitize_path_component(source_type, default="misc")
+    safe_ext = _sanitize_ext(extension, default="bin")
+    content_sha256 = hashlib.sha256(content_bytes).hexdigest()
+    return get_data_dir() / "raw" / safe_source / f"{content_sha256}.{safe_ext}.gz"
+
+
+__all__ = ["get_data_dir", "get_raw_snapshot_path", "save_raw_snapshot"]
