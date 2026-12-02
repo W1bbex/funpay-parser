@@ -24,7 +24,7 @@
 | **Parsing & Normalization** | [`funpayparsers`](https://github.com/funpayhub/funpayparsers) (FunPay Hub), `BeautifulSoup4`, MIME/MHTML потоковый декодер |
 | **Financial Math Engine** | Интервалы цен через `Decimal`, `Reverse Lot Matching Engine` |
 | **Interactive TUI & Logs** | `Rich` (интерактивные дашборды, таблицы, спиннеры), `Loguru` (ротация логов 10 MB, zip-компрессия, маскирование секретов) |
-| **Quality & Testing** | `pytest` (144 оффлайн-теста: моки сетевого стека, проверка транзакций, регрессионное покрытие) |
+| **Quality & Testing** | `pytest` (145 оффлайн-тестов: моки сетевого стека, проверка транзакций, регрессионное покрытие) |
 
 ---
 

@@ -419,6 +419,33 @@ def test_init_db_transactional_migration_and_duplicate_column_idempotency(tmp_pa
         assert "temp_col" not in cols
 
 
+def test_migration_rolls_back_if_existing_column_has_wrong_definition(tmp_path, monkeypatch):
+    migrations = tmp_path / "migrations"
+    migrations.mkdir()
+    (migrations / "001_schema.sql").write_text(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, extra INTEGER);",
+        encoding="utf-8",
+    )
+    (migrations / "002_upgrade.sql").write_text(
+        "ALTER TABLE items ADD COLUMN added TEXT;\n"
+        "-- Preserve legacy values only when the column has the expected definition.\n"
+        "ALTER TABLE items ADD COLUMN extra TEXT;\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(tmp_path / "migration.sqlite3"))
+    monkeypatch.setattr(db_mod, "MIGRATIONS_DIR", str(migrations))
+
+    with pytest.raises(RuntimeError, match="Migration failed 002_upgrade.sql"):
+        db_mod.init_db()
+
+    with db_mod.get_db() as conn:
+        assert [row["version"] for row in conn.execute("SELECT version FROM schema_migrations")] == [1]
+        assert {row["name"]: row["type"] for row in conn.execute("PRAGMA table_info(items)")} == {
+            "id": "INTEGER",
+            "extra": "INTEGER",
+        }
+
+
 def test_parse_price_handles_thousands_separators_and_currency_formats():
     from utils import parse_price
 

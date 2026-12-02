@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import glob
 import os
+import re
 import sqlite3
 
 from dotenv import load_dotenv
@@ -15,6 +16,13 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '
 default_db_path = os.path.join(BASE_DIR, 'data', 'analytics.sqlite3')
 DB_PATH = os.environ.get("FUNPAY_DB_PATH", default_db_path)
 MIGRATIONS_DIR = os.path.join(os.path.dirname(__file__), 'migrations')
+
+_ADD_NULLABLE_COLUMN = re.compile(
+    r"(?:\s|--[^\n]*\n|/\*.*?\*/)*"
+    r"ALTER\s+TABLE\s+([a-z_][a-z_0-9]*)\s+ADD\s+COLUMN\s+([a-z_][a-z_0-9]*)\s+"
+    r"(TEXT|INTEGER|REAL|BLOB|NUMERIC)\s*;?\s*",
+    re.IGNORECASE | re.DOTALL | re.ASCII,
+)
 
 def get_connection() -> sqlite3.Connection:
     active_db_path = os.environ.get("FUNPAY_DB_PATH") or DB_PATH
@@ -131,6 +139,25 @@ def _split_sql_statements(sql_script: str) -> list[str]:
     return statements
 
 
+def _column_already_added(cursor: sqlite3.Cursor, statement: str) -> bool:
+    match = _ADD_NULLABLE_COLUMN.fullmatch(statement)
+    if match is None:
+        return False
+    table, column, declared_type = match.groups()
+    existing = cursor.execute(
+        'SELECT type, "notnull", dflt_value, pk, hidden FROM pragma_table_xinfo(?, \'main\') '
+        'WHERE name = ? COLLATE NOCASE',
+        (table, column),
+    ).fetchone()
+    return existing is not None and (
+        existing["type"].upper() == declared_type.upper()
+        and not existing["notnull"]
+        and existing["dflt_value"] is None
+        and not existing["pk"]
+        and not existing["hidden"]
+    )
+
+
 def init_db() -> None:
     with get_db() as conn:
         conn.execute("PRAGMA journal_mode = WAL;")
@@ -164,12 +191,8 @@ def init_db() -> None:
                 with open(file_path, encoding='utf-8') as f:
                     sql_script = f.read()
                 for stmt in _split_sql_statements(sql_script):
-                    try:
+                    if not _column_already_added(cursor, stmt):
                         cursor.execute(stmt)
-                    except sqlite3.OperationalError as exc:
-                        if "duplicate column name" in str(exc).lower() and "alter table" in stmt.lower():
-                            continue
-                        raise
                 cursor.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
                 conn.commit()
             except Exception as e:
