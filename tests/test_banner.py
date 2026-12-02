@@ -3,16 +3,16 @@ import re
 
 from rich.console import Console
 
-import main
+from funpay_analytics.tui import console as tui_console
 
 
 def test_banner_renders_aligned_logo_with_blue_pay(monkeypatch, capsys):
     output = StringIO()
     monkeypatch.setattr(
-        main, "console", Console(file=output, width=80, force_terminal=True, color_system="truecolor", legacy_windows=False, no_color=False)
+        tui_console, "console", Console(file=output, width=80, force_terminal=True, color_system="truecolor", legacy_windows=False, no_color=False)
     )
 
-    main.show_banner()
+    tui_console.show_banner()
 
     rendered = output.getvalue()
     assert "\x1b[1;38;2;35;117;183m██████╗" in rendered

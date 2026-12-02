@@ -9,8 +9,6 @@ import pytest
 from bs4 import BeautifulSoup
 from rich.console import Console
 
-import main
-
 from funpay_analytics.harvest.json_importer import import_seller_json
 from funpay_analytics.harvest.profile_harvester import parse_profile
 from funpay_analytics.normalize.extract_own_orders import (
@@ -21,6 +19,7 @@ from funpay_analytics.normalize.extract_own_orders import (
 )
 from funpay_analytics.storage.db import get_connection
 import funpay_analytics.storage.db as db_mod
+from funpay_analytics.tui import market_report
 from parser import FUNPAY_COOKIES, get_review_interval, parse_lot_price
 from utils import (
     atomic_write_json,
@@ -136,11 +135,10 @@ def test_market_analytics_sums_nullable_review_prices(tmp_path, monkeypatch):
     report = [{"total_reviews": 4, "categories": {"Keys": {"reviews": revs}}}]
     (tmp_path / "market_report_v2.json").write_text(json.dumps(report), encoding="utf-8")
     output = StringIO()
-    monkeypatch.setattr(main, "BASE_DIR", tmp_path)
-    monkeypatch.setattr(main, "console", Console(file=output, width=120, color_system=None))
+    monkeypatch.setattr(market_report, "console", Console(file=output, width=120, color_system=None))
     monkeypatch.setattr("builtins.input", lambda *_: "")
 
-    main.show_market_analytics()
+    market_report.show_market_analytics(tmp_path)
 
     rendered = output.getvalue()
     assert "Keys" in rendered
