@@ -7,6 +7,7 @@ from io import StringIO
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from rich.cells import cell_len
 from rich.console import Console
 
 from funpay_analytics.engine.runner import mass_parse, parse_worker, run_pipeline
@@ -188,8 +189,11 @@ def test_show_seller_prefers_explicit_json_and_rejects_missing_or_invalid_args(t
     assert "FromSQLite" not in out_buf.getvalue()
 
     err_buf = StringIO()
-    monkeypatch.setattr(show_seller, "console", Console(file=err_buf, force_terminal=False))
-    monkeypatch.setattr("sys.argv", ["show_seller.py", str(tmp_path / "missing_report.json")])
+    missing_report = tmp_path / "missing_report.json"
+    wrap_width = cell_len(f"❌ Файл отчета {missing_report} не") + 1
+    monkeypatch.setattr(show_seller, "console", Console(file=err_buf, force_terminal=False, width=wrap_width))
+    monkeypatch.setattr("sys.argv", ["show_seller.py", str(missing_report)])
     show_seller.main()
-    assert "не найден" in err_buf.getvalue()
-    assert "14273448" not in err_buf.getvalue()
+    rendered = " ".join(err_buf.getvalue().split())
+    assert "не найден" in rendered
+    assert "14273448" not in rendered
