@@ -28,12 +28,12 @@ async def async_input(prompt_text: str = "") -> str:
 
 async def async_prompt(prompt_text: str, **kwargs) -> str:
     """Non-blocking Rich Prompt.ask wrapper for asyncio event loop."""
-    return await asyncio.to_thread(Prompt.ask, prompt_text, **kwargs)
+    return await asyncio.to_thread(lambda: Prompt.ask(prompt_text, **kwargs))
 
 
 async def async_confirm(prompt_text: str, **kwargs) -> bool:
     """Non-blocking Rich Confirm.ask wrapper for asyncio event loop."""
-    return await asyncio.to_thread(Confirm.ask, prompt_text, **kwargs)
+    return await asyncio.to_thread(lambda: Confirm.ask(prompt_text, **kwargs))
 
 
 def show_banner():

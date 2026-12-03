@@ -3,10 +3,12 @@ from __future__ import annotations
 import ipaddress
 import re
 from pathlib import Path
+from typing import Literal
 
 from funpay_analytics.core.fs import resolve_base_dir
 
-IMPERSONATES = ["chrome110", "chrome116", "chrome120", "edge101", "chrome124"]
+BrowserProfile = Literal["chrome110", "chrome116", "chrome120", "edge101", "chrome124"]
+IMPERSONATES: list[BrowserProfile] = ["chrome110", "chrome116", "chrome120", "edge101", "chrome124"]
 
 BROWSER_HEADERS_PROFILES: dict[str, dict[str, str]] = {
     "chrome110": {
@@ -167,7 +169,7 @@ def load_proxies(base_dir: str | Path | None = None) -> list[str]:
     return formatted_proxies
 
 
-def get_browser_for_proxy(proxy_url: str | None) -> str:
+def get_browser_for_proxy(proxy_url: str | None) -> BrowserProfile:
     """Returns deterministic browser fingerprint for a specific proxy based on its URL hash."""
     if not proxy_url:
         return "chrome120"

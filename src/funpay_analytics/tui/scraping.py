@@ -122,7 +122,7 @@ async def run_single_seller_parse(base_dir: Path) -> None:
             console.print(f"[bold {FP_BLUE}][!] Внимание: good_proxies.txt пуст. Запустите калибровку (пункт 2) или будет произведена попытка прямого соединения / доступных прокси.[/bold {FP_BLUE}]")
 
         if not proxies:
-            proxy_candidates = [None]
+            proxy_candidates: list[str | None] = [None]
         else:
             console.print(f"[{FP_BLUE}]Найдено {len(proxies)} прокси. Используем доступные узлы...[/{FP_BLUE}]")
             proxy_candidates = list(proxies[:5])
@@ -132,8 +132,7 @@ async def run_single_seller_parse(base_dir: Path) -> None:
         res = None
         start_time = time.time()
         for idx, proxy in enumerate(proxy_candidates):
-            browser = get_browser_for_proxy(proxy) if proxy else "chrome120"
-            proxy_dict = {"http": proxy, "https": proxy} if proxy else None
+            browser = get_browser_for_proxy(proxy)
             headers = {
                 "User-Agent": get_user_agent_for_browser(browser)
             }
@@ -141,7 +140,12 @@ async def run_single_seller_parse(base_dir: Path) -> None:
                 console.print(f"[{FP_BLUE}]Повтор с резервным прокси ({idx + 1}/{len(proxy_candidates)})...[/{FP_BLUE}]")
 
             try:
-                async with requests.AsyncSession(impersonate=browser, proxies=proxy_dict, timeout=30.0, cookies=FUNPAY_COOKIES) as client:
+                async with requests.AsyncSession(
+                    impersonate=browser,
+                    proxies={"http": proxy, "https": proxy} if proxy else None,
+                    timeout=30.0,
+                    cookies=FUNPAY_COOKIES,
+                ) as client:
                     with Progress(SpinnerColumn(style=FP_BLUE), TextColumn(f"[bold {FP_WHITE}]Сбор профиля, активных лотов и отзывов..."), transient=True) as progress:
                         progress.add_task("parse", total=None)
                         res = await parse_profile(client, user_id, proxy=proxy, user_agent=headers['User-Agent'], max_reviews=max_reviews)
