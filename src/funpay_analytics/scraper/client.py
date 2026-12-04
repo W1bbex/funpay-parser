@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import random
 from typing import Any
 
@@ -93,12 +94,13 @@ async def fetch_seller_reviews(
     max_reviews: int | None = None,
     reviews_parser_cls: Any = None,
     raise_not_found: bool = False,
-) -> tuple[dict[str, list[dict[str, Any]]], int] | None:
+) -> tuple[dict[str, list[dict[str, Any]]], int, bool] | None:
     """Performs pagination and collects reviews for the target seller."""
     if reviews_parser_cls is None:
         reviews_parser_cls = DefaultReviewsParser
     total_reviews = 0
     categories_reviews: dict[str, list[dict[str, Any]]] = {}
+    pagination_truncated = False
 
     def process_batch(batch_reviews: list[Any]) -> int:
         nonlocal total_reviews
@@ -133,6 +135,7 @@ async def fetch_seller_reviews(
         cursor_key = str(next_id)
         if cursor_key in seen_cursors:
             logger.warning(f"[ID {user_id}] Обнаружен повторяющийся курсор пагинации {cursor_key!r}. Останавливаем сбор.")
+            pagination_truncated = True
             break
         seen_cursors.add(cursor_key)
 
@@ -220,7 +223,7 @@ async def fetch_seller_reviews(
         next_id = next_batch.next_review_id
         page += 1
 
-    return categories_reviews, total_reviews
+    return categories_reviews, total_reviews, pagination_truncated
 
 
 async def parse_profile(
@@ -320,17 +323,26 @@ async def parse_profile(
     )
     if review_res is None:
         return None
-    categories_reviews, total_reviews = review_res
+    if len(review_res) == 3:
+        categories_reviews, total_reviews, pagination_truncated = review_res
+    else:
+        categories_reviews, total_reviews = review_res
+        pagination_truncated = False
 
     categories = match_and_filter_lots(all_active_lots, categories_reviews)
 
     logger.success(f"[ID {user_id}] Готово! Собрано отзывов: {total_reviews}.")
 
-    return {
+    result: dict[str, Any] = {
         "schema_version": 2,
         "seller_id": user_id,
         "username": username,
         "currency": "RUB",
         "total_reviews": total_reviews,
+        "collected_at": datetime.now(timezone.utc).isoformat(),
         "categories": categories,
     }
+    if pagination_truncated:
+        result["status"] = "partial"
+        result["pagination_truncated"] = True
+    return result

@@ -5,6 +5,7 @@ import inspect
 import json
 import os
 import random
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,32 @@ from funpay_analytics.scraper.client import (
     parse_profile as default_parse_profile,
 )
 from funpay_analytics.scraper.proxy_pool import ping_and_rank as default_ping_and_rank
+
+
+_LIBRARY_WRITE_LOCKS_GUARD = threading.Lock()
+_LIBRARY_WRITE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_library_write_lock(path: str) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(path))
+    with _LIBRARY_WRITE_LOCKS_GUARD:
+        lock = _LIBRARY_WRITE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _LIBRARY_WRITE_LOCKS[key] = lock
+        return lock
+
+
+def _write_json_locked(
+    target_path: str,
+    data: Any,
+    write_lock: threading.Lock,
+    stop_event: threading.Event | None = None,
+) -> bool:
+    with write_lock:
+        if stop_event is not None and stop_event.is_set():
+            return True
+        return bool(atomic_write_json(target_path, data))
 
 
 def _resolve_base_dir(base_dir: str | Path | None = None) -> str:
@@ -129,8 +156,9 @@ async def parse_worker(
                     report_path = os.path.join(reports_dir, f"seller_{user_id}.json")
                     written = bool(await asyncio.to_thread(atomic_writer, report_path, res))
                     if written:
+                        is_partial = bool(res.get("pagination_truncated") or res.get("status") == "partial")
                         library[user_id] = {
-                            "status": "completed",
+                            "status": "partial" if is_partial else "completed",
                             "reviews": reviews,
                         }
                         consecutive_errors = 0
@@ -181,11 +209,16 @@ async def parse_worker(
 
 
 async def background_library_saver(
-    library: dict[str, Any], lock: asyncio.Lock | None = None, base_dir: str | None = None
+    library: dict[str, Any],
+    lock: asyncio.Lock | None = None,
+    base_dir: str | None = None,
+    write_lock: threading.Lock | None = None,
+    stop_event: threading.Event | None = None,
 ) -> None:
     """Background task periodically saving library_v2.json to disk."""
     effective_base_dir = _resolve_base_dir(base_dir)
     target_path = os.path.join(effective_base_dir, "library_v2.json")
+    active_lock = write_lock if write_lock is not None else _get_library_write_lock(target_path)
     while True:
         await asyncio.sleep(30)
         if lock:
@@ -193,7 +226,7 @@ async def background_library_saver(
                 lib_copy = library.copy()
         else:
             lib_copy = library.copy()
-        saved = await asyncio.to_thread(atomic_write_json, target_path, lib_copy)
+        saved = await asyncio.to_thread(_write_json_locked, target_path, lib_copy, active_lock, stop_event)
         if saved:
             logger.debug("Фоновое сохранение library_v2.json выполнено.")
         else:
@@ -312,7 +345,17 @@ async def mass_parse(
     for s in top_ids:
         queue.put_nowait(s["uid"])
 
-    saver_task = asyncio.create_task(background_library_saver(library, base_dir=effective_base_dir))
+    library_path = os.path.join(effective_base_dir, "library_v2.json")
+    lib_write_lock = _get_library_write_lock(library_path)
+    saver_stop_event = threading.Event()
+    saver_task = asyncio.create_task(
+        background_library_saver(
+            library,
+            base_dir=effective_base_dir,
+            write_lock=lib_write_lock,
+            stop_event=saver_stop_event,
+        )
+    )
 
     retry_map: dict[str, int] = {}
     active_workers = [0]
@@ -347,6 +390,7 @@ async def mass_parse(
         await asyncio.gather(*workers, return_exceptions=True)
         raise
     finally:
+        saver_stop_event.set()
         saver_task.cancel()
         try:
             await saver_task
@@ -354,10 +398,11 @@ async def mass_parse(
             pass
         lib_final = library.copy()
         saved_lib = await asyncio.to_thread(
-            atomic_write_json, os.path.join(effective_base_dir, "library_v2.json"), lib_final
+            _write_json_locked, library_path, lib_final, lib_write_lock
         )
         if not saved_lib:
             logger.error("Не удалось сохранить итоговый library_v2.json!")
+            stats["library_save_failed"] = True
 
     if not queue.empty():
         unprocessed = queue.qsize()
@@ -406,7 +451,9 @@ async def run_pipeline(
             missing_input = True
     except (KeyboardInterrupt, asyncio.CancelledError):
         interrupted = True
-        saved_on_interrupt = await asyncio.to_thread(atomic_write_json, library_path, library)
+        saved_on_interrupt = await asyncio.to_thread(
+            _write_json_locked, library_path, library.copy(), _get_library_write_lock(library_path)
+        )
         if saved_on_interrupt:
             logger.warning("Парсинг прерван пользователем (Ctrl+C). Прогресс сохранен.")
         else:
@@ -456,7 +503,7 @@ async def run_pipeline(
             logger.error(f"Необработанных продавцов (сбой воркеров): {stats['unprocessed_count']}")
         logger.info("========================================")
 
-    if interrupted or missing_input or report_save_failed:
+    if interrupted or missing_input or report_save_failed or stats.get("library_save_failed"):
         return False
     if stats.get("unprocessed_count", 0) > 0:
         return False
