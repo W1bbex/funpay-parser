@@ -313,3 +313,26 @@ def test_direct_package_imports_and_domain_functions():
     delay = get_smart_delay(is_proxy=True)
     assert 0.5 <= delay <= 2.5
 
+
+def test_match_and_filter_lots_keeps_valid_intervals_when_some_reviews_lack_buckets():
+    from funpay_analytics.parser.lot_filter import match_and_filter_lots
+
+    lots = [
+        {"id": "1", "section": "Steam", "price": 120.0, "title": "Matching"},
+        {"id": "2", "section": "Steam", "price": 5000.0, "title": "TooExpensive"},
+        {"id": "3", "section": "Valorant", "price": 5000.0, "title": "OnlyFallback"},
+    ]
+    categories_reviews = {
+        "Steam": [
+            {"price": 100.0, "date": "today"},
+            {"price": 0.0, "date": "today"},
+        ],
+        "Valorant": [
+            {"price": 0.0, "date": "today"},
+        ],
+    }
+
+    result = match_and_filter_lots(lots, categories_reviews)
+    assert [lot["id"] for lot in result["Steam"]["candidate_lots"]] == ["1"]
+    assert [lot["id"] for lot in result["Valorant"]["candidate_lots"]] == ["3"]
+

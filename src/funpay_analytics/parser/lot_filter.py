@@ -137,16 +137,12 @@ def match_and_filter_lots(all_active_lots: list[dict[str, Any]], categories_revi
         filtered_lots = []
 
         intervals = []
-        disable_filtering = False
-
         for r in reviews:
             iv = get_review_interval(r["price"])
-            if iv is None:
-                disable_filtering = True
-                break
-            intervals.append(iv)
+            if iv is not None:
+                intervals.append(iv)
 
-        if disable_filtering:
+        if not intervals:
             filtered_lots = lots.copy()
         else:
             for lot in lots:
