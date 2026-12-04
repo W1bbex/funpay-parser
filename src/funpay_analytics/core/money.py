@@ -6,66 +6,66 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 
+_CURRENCY_TOKEN_PATTERN = r"(?:[₽$€¥£₴₸]|(?:RUB|RUR|USD|EUR|UAH|KZT|BYN|GBP|руб\.?|р\.?))"
+_UNIT_DENOM_RE = re.compile(r"^(?:\d+\s*)?[a-zA-Zа-яА-ЯёЁ]+\.?$")
+_STRICT_NUMBER_PATTERN = (
+    r"(?:"
+    r"\.\d+"
+    r"|\d{1,3}(?:\.\d{3})+\.\d{2}"
+    r"|\d{1,3}(?:\.\d{3})+,\d+"
+    r"|\d{1,3}(?:,\d{3})+\.\d+"
+    r"|\d{1,3}(?: \d{3})+(?:[.,]\d+)?"
+    r"|\d{1,3}(?:,\d{3})+"
+    r"|\d+(?:[.,]\d+)?"
+    r")"
+)
+_STRICT_PRICE_RE = re.compile(
+    rf"^(?:{_CURRENCY_TOKEN_PATTERN}\s*)?(?P<num>{_STRICT_NUMBER_PATTERN})(?:\s*{_CURRENCY_TOKEN_PATTERN})?$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_numeric_token(num: str) -> str:
+    """Normalizes a validated numeric price token into canonical `<int>[.<frac>]` form."""
+    if num.startswith("."):
+        return "0" + num
+    if " " in num:
+        return num.replace(" ", "").replace(",", ".")
+    if "," in num and "." in num:
+        if num.rfind(".") > num.rfind(","):
+            return num.replace(",", "")
+        return num.replace(".", "").replace(",", ".")
+    if "," in num:
+        if re.fullmatch(r"\d{1,3}(?:,\d{3})+", num):
+            return num.replace(",", "")
+        return num.replace(",", ".")
+    if num.count(".") > 1:
+        parts = num.split(".")
+        return "".join(parts[:-1]) + "." + parts[-1]
+    return num
+
+
 def _clean_price_string(val: str) -> str:
-    """Cleans currency strings, strips per-unit tails and normalizes decimal delimiters."""
-    raw = str(val).replace("\xa0", " ").strip()
+    """Parses currency strings via strict numeric + currency + unit-denominator grammar."""
+    raw = re.sub(r"\s+", " ", str(val).replace("\xa0", " ")).strip()
     if not raw:
         return ""
 
-    # If there is a per-unit tail like "10 руб. / 1 шт.", take only the price part
+    # Allow only a single per-unit denominator tail containing unit letters (e.g., "10 руб. / 1 шт.")
     if "/" in raw:
-        raw = raw.split("/", 1)[0].strip()
+        left, right = raw.split("/", 1)
+        right_clean = right.strip()
+        if not right_clean or not _UNIT_DENOM_RE.fullmatch(right_clean):
+            return ""
+        raw = left.strip()
+        if not raw:
+            return ""
 
-    # Reject negative amounts and scientific notation instead of silently mangling digits
-    if re.search(r"(?:^|\s)-\s*\d", raw) or raw.startswith("-"):
-        return ""
-    if re.search(r"\d[eE][+-]?\d", raw):
-        return ""
-
-    # Strip currency words, symbols and abbreviations with optional trailing dots
-    raw = re.sub(r"[a-zA-Zа-яА-ЯёЁ₽$€¥£₴₸]+\.?\s*", "", raw).strip()
-    # Keep a leading decimal dot like ".50", strip only trailing/edge punctuation
-    raw = raw.strip(" ,").rstrip(".")
-    if raw.startswith(","):
-        raw = raw.lstrip(",")
-    if not raw:
+    match = _STRICT_PRICE_RE.fullmatch(raw)
+    if match is None:
         return ""
 
-    # Both comma and dot present
-    if "," in raw and "." in raw:
-        if raw.rfind(".") > raw.rfind(","):
-            # Format 1,500.50 -> comma is thousands separator
-            raw = raw.replace(",", "")
-        else:
-            # Format 1.500,50 -> dot is thousands separator, comma is decimal
-            raw = raw.replace(".", "").replace(",", ".")
-    elif "," in raw:
-        digits_and_comma = re.sub(r"[^\d,]", "", raw)
-        if re.search(r"^\d{1,3}(?:,\d{3})+$", digits_and_comma):
-            raw = raw.replace(",", "")
-        else:
-            raw = raw.replace(",", ".")
-    elif "." in raw:
-        digits_and_dot = re.sub(r"[^\d.]", "", raw)
-        if digits_and_dot.count(".") > 1:
-            parts = digits_and_dot.split(".")
-            # If last component is 2 digits (kopecks/cents), keep last dot as decimal separator
-            if len(parts[-1]) == 2:
-                raw = "".join(parts[:-1]) + "." + parts[-1]
-            else:
-                raw = "".join(parts)
-
-    cleaned = re.sub(r"[^\d.]", "", raw)
-    if not cleaned:
-        return ""
-    if cleaned.startswith("."):
-        cleaned = "0" + cleaned
-    if cleaned.count(".") > 1:
-        parts = cleaned.split(".")
-        cleaned = "".join(parts[:-1]) + "." + parts[-1]
-    if cleaned == "." or cleaned.endswith("."):
-        cleaned = cleaned.rstrip(".")
-    return cleaned
+    return _normalize_numeric_token(match.group("num"))
 
 
 def to_price_minor(price_val: Any) -> int:

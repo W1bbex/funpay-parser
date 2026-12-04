@@ -44,6 +44,24 @@ def test_money_leading_dot_scientific_negative_and_nan():
     assert parse_price("-100 ₽") == 0.0
 
 
+@pytest.mark.parametrize(
+    "bad_price",
+    [
+        "100 руб. за 2 шт",
+        "1.2.3",
+        "ID450",
+        "100/200",
+        "100 20",
+        "1,2,3",
+        "abc 100",
+    ],
+)
+def test_money_rejects_composite_and_ambiguous_strings(bad_price):
+    with pytest.raises(ValueError):
+        to_price_minor(bad_price)
+    assert parse_price(bad_price) == 0.0
+
+
 def test_extract_orders_delegates_european_and_negative_prices():
     html = """
     <a class="tc-item" href="https://funpay.com/orders/EUR1/">

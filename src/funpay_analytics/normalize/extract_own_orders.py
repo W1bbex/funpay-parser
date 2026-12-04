@@ -146,11 +146,12 @@ def validate_orders(orders):
         if not o.get('category_text'):
             missing.append('category_text')
 
-        if missing:
+        if o.get('currency_error') and set(missing) <= {'seller_total_minor'}:
+            errors.append(f"Заказ #{o.get('order_id', idx)}: ошибка валюты ({o['currency_error']})")
+        elif missing:
             errors.append(f"Заказ #{o.get('order_id', idx)}: отсутствуют обязательные поля {missing}")
-        elif o.get('currency_error') or ('currency' in o and not o.get('currency')):
-            reason = o.get('currency_error') or 'валюта не определена'
-            errors.append(f"Заказ #{o.get('order_id', idx)}: ошибка валюты ({reason})")
+        elif 'currency' in o and not o.get('currency'):
+            errors.append(f"Заказ #{o.get('order_id', idx)}: ошибка валюты (валюта не определена)")
         else:
             valid.append(o)
 
