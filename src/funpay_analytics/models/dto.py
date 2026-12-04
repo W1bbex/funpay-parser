@@ -155,8 +155,16 @@ class SellerSummary:
         total_reviews = int(seller_row[3]) if seller_row[3] is not None else 0
 
         # Aggregate reviews from the latest completed/non-empty valid review/JSON snapshot
+        snapshot_order_expr = """COALESCE(
+            strftime('%Y-%m-%d %H:%M:%f', CASE WHEN json_valid(rs.metadata_json) THEN json_extract(rs.metadata_json, '$.collected_at') END),
+            CASE WHEN json_valid(rs.metadata_json) THEN json_extract(rs.metadata_json, '$.collected_at') END,
+            strftime('%Y-%m-%d %H:%M:%f', rs.fetched_at_utc),
+            rs.fetched_at_utc,
+            strftime('%Y-%m-%d %H:%M:%f', rs.created_at_utc),
+            rs.created_at_utc
+        )"""
         cursor.execute(
-            """
+            f"""
             SELECT rs.id
             FROM raw_snapshots rs
             WHERE rs.seller_id = ?
@@ -168,7 +176,7 @@ class SellerSummary:
                       AND EXISTS (SELECT 1 FROM reviews r WHERE r.raw_snapshot_id = rs.id)
                   )
               )
-            ORDER BY rs.id DESC LIMIT 1
+            ORDER BY {snapshot_order_expr} DESC, rs.id DESC LIMIT 1
             """,
             (seller_id,),
         )
@@ -191,7 +199,7 @@ class SellerSummary:
             }
         else:
             cursor.execute(
-                """
+                f"""
                 SELECT r.category_text, COUNT(*) as rev_c, COALESCE(SUM(r.price_minor), 0) as sum_minor
                 FROM reviews r
                 WHERE r.seller_id = ?
@@ -201,7 +209,7 @@ class SellerSummary:
                       JOIN raw_snapshots rs ON rs.id = r2.raw_snapshot_id
                       WHERE r2.seller_id = ?
                         AND COALESCE(rs.parser_status, 'pending') NOT IN ('failed', 'error')
-                      ORDER BY r2.raw_snapshot_id DESC LIMIT 1
+                      ORDER BY {snapshot_order_expr} DESC, r2.raw_snapshot_id DESC LIMIT 1
                   )
                   AND r.category_text IS NOT NULL
                 GROUP BY r.category_text
@@ -215,7 +223,7 @@ class SellerSummary:
 
         # Aggregate lots strictly from the latest valid snapshot of the matching type
         cursor.execute(
-            """
+            f"""
             SELECT rs.id, rs.source_type
             FROM raw_snapshots rs
             WHERE rs.seller_id = ?
@@ -230,7 +238,7 @@ class SellerSummary:
                       )
                   )
               )
-            ORDER BY rs.id DESC LIMIT 1
+            ORDER BY {snapshot_order_expr} DESC, rs.id DESC LIMIT 1
             """,
             (seller_id,),
         )

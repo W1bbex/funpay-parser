@@ -9,6 +9,24 @@ from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_sn
 _to_price_minor = to_price_minor
 
 
+def _parse_iso_datetime(val: object) -> datetime | None:
+    """Parses an ISO-8601 timestamp into an aware UTC datetime when possible."""
+    if not isinstance(val, str):
+        return None
+    text = val.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _parse_positive_int_id(val: object, field_name: str) -> int:
     """Strictly parses a positive integer ID, rejecting booleans and non-numeric values."""
     if isinstance(val, bool):
@@ -60,12 +78,14 @@ def import_seller_json(file_path):
         raise ValueError(f"Неподдерживаемая валюта: {raw_currency} (ожидается RUB)")
 
     categories = data.get("categories")
-    if not categories or not isinstance(categories, dict):
+    if categories is None or not isinstance(categories, dict):
         raise ValueError("Отсутствует или некорректен объект categories")
 
-    collected_at = data.get("collected_at")
-    if not isinstance(collected_at, str) or not collected_at.strip():
+    raw_collected_at = data.get("collected_at")
+    if not isinstance(raw_collected_at, str) or not raw_collected_at.strip():
         collected_at = datetime.now(timezone.utc).isoformat()
+    else:
+        collected_at = raw_collected_at.strip()
 
     # Валидация и сбор лотов
     # Один lot_id может прийти из разных категорий.
@@ -198,15 +218,29 @@ def import_seller_json(file_path):
                 raise Exception("Не удалось получить ID raw_snapshot")
             snapshot_id = snapshot_row[0]
 
-            # Обновление продавца
-            cursor.execute('''
-                INSERT INTO sellers (id, name, reviews_count, last_seen_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    name=excluded.name,
-                    reviews_count=excluded.reviews_count,
-                    last_seen_at=excluded.last_seen_at
-            ''', (seller_id, username, reviews_count, collected_at))
+            # Обновление продавца (только если снимок не старше текущего last_seen_at)
+            cursor.execute("SELECT last_seen_at FROM sellers WHERE id=?", (seller_id,))
+            existing_seller = cursor.fetchone()
+            if existing_seller is None:
+                cursor.execute(
+                    "INSERT INTO sellers (id, name, reviews_count, last_seen_at) VALUES (?, ?, ?, ?)",
+                    (seller_id, username, reviews_count, collected_at),
+                )
+            else:
+                existing_last_seen = existing_seller[0]
+                should_update_seller = True
+                if isinstance(existing_last_seen, str) and existing_last_seen.strip():
+                    new_dt = _parse_iso_datetime(collected_at)
+                    old_dt = _parse_iso_datetime(existing_last_seen)
+                    if new_dt is not None and old_dt is not None:
+                        should_update_seller = new_dt >= old_dt
+                    else:
+                        should_update_seller = collected_at >= existing_last_seen.strip()
+                if should_update_seller:
+                    cursor.execute(
+                        "UPDATE sellers SET name=?, reviews_count=?, last_seen_at=? WHERE id=?",
+                        (username, reviews_count, collected_at, seller_id),
+                    )
 
             # Вставка лотов (уникальных)
             for lot_id, lot_data in parsed_lots.items():
