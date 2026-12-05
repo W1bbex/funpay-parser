@@ -336,3 +336,108 @@ def test_match_and_filter_lots_keeps_valid_intervals_when_some_reviews_lack_buck
     assert [lot["id"] for lot in result["Steam"]["candidate_lots"]] == ["1"]
     assert [lot["id"] for lot in result["Valorant"]["candidate_lots"]] == ["3"]
 
+
+def test_reviews_parser_realistic_funpay_html_fixture_end_to_end():
+    from funpayparsers.parsers.reviews_parser import ReviewsParser
+    from funpay_analytics.scraper.client import parse_profile
+
+    page1_html = """
+    <html>
+      <body>
+        <span class="mr4">OfflineSeller</span>
+        <div class="mb20">
+          <div class="offer">
+            <div class="offer-list-title">Steam, Пополнение баланса</div>
+            <a href="https://funpay.com/lots/offer?id=7001" class="tc-item">
+              <div class="tc-desc">Пополнение 180 руб</div>
+              <div class="tc-price">180.00 <span class="rub">₽</span></div>
+              <div class="tc-amount">15 шт.</div>
+            </a>
+            <a href="https://funpay.com/lots/offer?id=7002" class="tc-item">
+              <div class="tc-desc">VIP лот</div>
+              <div class="tc-price">9000.00 <span class="rub">₽</span></div>
+            </a>
+          </div>
+        </div>
+        <div class="reviews-list">
+          <div class="review-container">
+            <div class="review-item">
+              <div class="review-item-row">
+                <div class="review-item-user">
+                  <div class="avatar-photo"><img src="https://funpay.com/img/avatar1.png" alt=""></div>
+                  <div class="media-user-name"><a href="https://funpay.com/users/1001/">BuyerOne</a></div>
+                </div>
+                <div class="review-item-rating">
+                  <div class="rating"><div class="rating5"></div></div>
+                </div>
+                <div class="review-item-date">Сегодня, 14:20</div>
+                <div class="review-item-order"><a href="https://funpay.com/orders/AB12CD34/">Заказ #AB12CD34</a></div>
+                <div class="review-item-detail">Steam, Пополнение баланса, 200 ₽</div>
+              </div>
+              <div class="review-item-text">Быстро и четко, спасибо!</div>
+              <div class="review-compiled-reply"><div>Обращайтесь еще!</div></div>
+            </div>
+          </div>
+          <input type="hidden" name="user_id" value="888">
+          <input type="hidden" name="filter" value="">
+          <input type="hidden" name="continue" value="cursor_page_2">
+        </div>
+      </body>
+    </html>
+    """
+
+    page2_html = """
+    <div class="reviews-list">
+      <div class="review-container">
+        <div class="review-item">
+          <div class="review-item-row">
+            <div class="review-item-user">
+              <div class="avatar-photo"><img src="https://funpay.com/img/avatar2.png" alt=""></div>
+            </div>
+            <div class="review-item-date">Вчера</div>
+            <div class="review-item-detail">Telegram, Каналы, 1 200.50 ₽</div>
+          </div>
+          <div class="review-item-text">Все прошло хорошо</div>
+        </div>
+      </div>
+      <input type="hidden" name="user_id" value="888">
+      <input type="hidden" name="filter" value="">
+    </div>
+    """
+
+    # Direct ReviewsParser parsing of realistic HTML card + pagination cursor
+    parsed_page1 = ReviewsParser(page1_html).parse()
+    assert parsed_page1.user_id == 888
+    assert parsed_page1.next_review_id == "cursor_page_2"
+    assert len(parsed_page1.reviews) == 1
+    first = parsed_page1.reviews[0]
+    assert first.category_str == "Steam, Пополнение баланса"
+    assert first.order_total is not None and float(first.order_total.value) == 200.0
+    assert first.rating == 5
+    assert first.date_text == "Сегодня, 14:20"
+    assert first.text == "Быстро и четко, спасибо!"
+    assert first.reply == "Обращайтесь еще!"
+    assert first.order_id == "AB12CD34"
+
+    # End-to-end parse_profile with real ReviewsParser across two offline HTML pages
+    session = MockSession(
+        get_responses={"https://funpay.com/users/888/": MockResponse(page1_html)},
+        post_responses=[MockResponse(page2_html)],
+    )
+    with patch("funpay_analytics.scraper.client.asyncio.sleep", return_value=None):
+        res = asyncio.run(parse_profile(session, "888", reviews_parser_cls=ReviewsParser))
+
+    assert res is not None
+    assert res["username"] == "OfflineSeller"
+    assert res["total_reviews"] == 2
+    assert session.post_call_count == 1
+    steam_cat = res["categories"]["Steam, Пополнение баланса"]
+    assert len(steam_cat["reviews"]) == 1
+    assert steam_cat["reviews"][0]["price"] == 200.0
+    assert [lot["id"] for lot in steam_cat["candidate_lots"]] == ["7001"]
+    tg_cat = res["categories"]["Telegram, Каналы"]
+    assert tg_cat["reviews"][0]["price"] == 1200.5
+    assert tg_cat["reviews"][0]["rating"] is None
+    assert tg_cat["reviews"][0]["date"] == "Вчера"
+    assert tg_cat["reviews"][0]["text"] == "Все прошло хорошо"
+
