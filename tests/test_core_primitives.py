@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import gzip
+import json
 import os
 import subprocess
 import sys
+from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 from bs4 import BeautifulSoup
+from rich.console import Console
 
+import show_seller
 from funpay_analytics.core import (
     hide_proxy_credentials,
     normalize_proxy,
@@ -18,9 +22,11 @@ from funpay_analytics.core import (
     sanitize_proxy_secrets,
     to_price_minor,
 )
+from funpay_analytics.core.logging import setup_file_logging
 from funpay_analytics.normalize.extract_own_orders import extract_orders
 from funpay_analytics.storage import db as db_mod
 from funpay_analytics.storage.raw_lake import save_raw_snapshot
+from utils import atomic_write_json, atomic_write_lines, extract_user_id
 
 
 def test_money_leading_dot_scientific_negative_and_nan():
@@ -150,3 +156,149 @@ def test_cli_help_does_not_create_logs_dir(tmp_path):
     )
     assert res.returncode == 0
     assert not (tmp_path / "logs" / "parser.log").exists()
+
+
+def test_extract_user_id_from_url_or_raw():
+    assert extract_user_id("14273448") == "14273448"
+    assert extract_user_id("https://funpay.com/users/14273448/") == "14273448"
+    assert extract_user_id("https://funpay.com/users/14273448") == "14273448"
+    assert extract_user_id("funpay.com/users/14273448/") == "14273448"
+    assert extract_user_id("   https://funpay.com/ru/users/3/  ") == "3"
+    assert extract_user_id("w1bbex") is None
+    assert extract_user_id("W1bbex") is None
+    assert extract_user_id("Dipper") is None
+    assert extract_user_id("not-a-valid-input") is None
+    assert extract_user_id("") is None
+
+
+def test_atomic_write_json_replaces_from_distinct_temporary_files(tmp_path, monkeypatch):
+    """The previous JSON remains readable until each complete replacement is ready."""
+    target = tmp_path / "data.json"
+    target.write_text('{"version": 0}', encoding="utf-8")
+    replace = os.replace
+    temporary_paths = []
+
+    def observe_replace(source, destination):
+        source = Path(source)
+        assert Path(destination) == target
+        assert source != target
+        assert source.parent == target.parent
+        assert json.loads(target.read_text(encoding="utf-8")) == {"version": len(temporary_paths)}
+        assert json.loads(source.read_text(encoding="utf-8")) == {"version": len(temporary_paths) + 1}
+        temporary_paths.append(source)
+        replace(source, destination)
+
+    monkeypatch.setattr("utils.os.replace", observe_replace)
+    atomic_write_json(str(target), {"version": 1})
+    atomic_write_json(str(target), {"version": 2})
+
+    assert len(temporary_paths) == len(set(temporary_paths)) == 2
+    assert json.loads(target.read_text(encoding="utf-8")) == {"version": 2}
+    assert set(tmp_path.iterdir()) == {target}
+
+
+def test_atomic_write_json_preserves_old_file_and_cleans_temp_on_replace_error(tmp_path, monkeypatch):
+    target = tmp_path / "data.json"
+    original = '{"version": 0}\n'
+    target.write_text(original, encoding="utf-8")
+    replace = MagicMock(side_effect=OSError("replacement denied"))
+    monkeypatch.setattr("utils.os.replace", replace)
+
+    atomic_write_json(str(target), {"version": 1})
+
+    replace.assert_called_once()
+    assert target.read_text(encoding="utf-8") == original
+    assert set(tmp_path.iterdir()) == {target}
+
+
+def test_atomic_write_lines_unique_tmp(tmp_path, monkeypatch):
+    target = tmp_path / "test.txt"
+    lines = ["line1", "line2"]
+    created_tmps = []
+    real_replace = os.replace
+
+    def tracked_replace(src, dst):
+        created_tmps.append(str(src))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", tracked_replace)
+    atomic_write_lines(str(target), lines)
+
+    assert target.exists()
+    assert target.read_text(encoding="utf-8").splitlines() == lines
+    assert len(created_tmps) == 1
+    assert created_tmps[0].startswith(str(target) + ".tmp.")
+    assert not os.path.exists(created_tmps[0])
+
+
+def test_atomic_write_lines_boolean_contract(tmp_path, monkeypatch):
+    target = tmp_path / "test_lines.txt"
+    assert atomic_write_lines(str(target), ["line1", "line2"]) is True
+    assert target.read_text(encoding="utf-8").splitlines() == ["line1", "line2"]
+
+    monkeypatch.setattr("utils.os.replace", lambda s, d: (_ for _ in ()).throw(OSError("disk full")))
+    assert atomic_write_lines(str(target), ["fail"]) is False
+
+
+def test_markup_escape_prevents_rich_errors(tmp_path, monkeypatch):
+    output = StringIO()
+    test_console = Console(file=output, force_terminal=False)
+    monkeypatch.setattr(show_seller, "console", test_console)
+
+    untrusted_strings = [
+        "[/bold]",
+        "[bold red]error[/bold red]",
+        "User[123]",
+        "[/a][/b]",
+        "{'key': [1, 2, 3]}",
+    ]
+
+    for idx, s in enumerate(untrusted_strings, 1):
+        report_file = tmp_path / f"seller_{idx}.json"
+        report_file.write_text(
+            json.dumps({"username": s, "total_reviews": 1, "categories": {s: {"reviews": [], "candidate_lots": []}}, "source": "json"}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("sys.argv", ["show_seller.py", str(report_file)])
+        show_seller.main()
+
+    rendered = output.getvalue()
+    assert rendered
+    for s in untrusted_strings:
+        assert s in rendered
+
+
+def test_core_package_exports_and_imports():
+    from funpay_analytics.core import (
+        IMPERSONATES,
+        atomic_write_json,
+        atomic_write_lines,
+        extract_user_id,
+        get_browser_for_proxy,
+        hide_proxy_credentials,
+        is_running_under_pytest,
+        load_proxies,
+        logger,
+        normalize_proxy,
+        parse_price,
+        setup_file_logging,
+    )
+
+    assert len(IMPERSONATES) > 0
+    assert callable(get_browser_for_proxy)
+    assert callable(hide_proxy_credentials)
+    assert logger is not None
+    assert callable(normalize_proxy)
+    assert callable(setup_file_logging)
+    assert callable(parse_price)
+    assert callable(load_proxies)
+    assert callable(atomic_write_json)
+    assert callable(atomic_write_lines)
+    assert is_running_under_pytest() is True
+    assert extract_user_id("seller_12345.json") == "12345"
+
+
+def test_logging_setup_file_logging_skips_under_pytest(tmp_path):
+    log_dir = tmp_path / "test_logs"
+    setup_file_logging(log_dir)
+    assert not (log_dir / "parser.log").exists()

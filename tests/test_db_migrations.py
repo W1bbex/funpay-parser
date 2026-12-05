@@ -1,0 +1,128 @@
+"""Tests for SQLite database connections, initialization, and transactional migrations."""
+from __future__ import annotations
+
+import pytest
+
+import funpay_analytics.storage.db as db_mod
+from funpay_analytics.storage.db import get_connection
+
+
+def test_db_dirname_empty_safety(tmp_path, monkeypatch):
+    test_db = tmp_path / "test_local.sqlite3"
+    monkeypatch.delenv("FUNPAY_DB_PATH", raising=False)
+    monkeypatch.setattr(db_mod, "DB_PATH", str(test_db.name))
+    monkeypatch.chdir(tmp_path)
+
+    conn = db_mod.get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1;")
+        assert cursor.fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_db_get_connection_dynamic_env(tmp_path, monkeypatch):
+    custom_db = tmp_path / "custom_dynamic.sqlite3"
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(custom_db))
+
+    conn = get_connection()
+    try:
+        assert custom_db.exists()
+    finally:
+        conn.close()
+
+
+def test_init_db_transactional_migration_and_duplicate_column_idempotency(tmp_path, monkeypatch):
+    db_file = tmp_path / "test_migrations.sqlite3"
+    mig_dir = tmp_path / "migrations"
+    mig_dir.mkdir()
+    (mig_dir / "001_init.sql").write_text(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);\n"
+        "ALTER TABLE items ADD COLUMN extra TEXT;\n"
+        "ALTER TABLE items ADD COLUMN extra TEXT;\n",
+        encoding="utf-8",
+    )
+    (mig_dir / "002_broken.sql").write_text(
+        "ALTER TABLE items ADD COLUMN temp_col TEXT;\n"
+        "INSERT INTO non_existent_table VALUES (1);\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(db_file))
+    monkeypatch.setattr(db_mod, "MIGRATIONS_DIR", str(mig_dir))
+
+    with pytest.raises(Exception, match="Migration failed 002_broken.sql"):
+        db_mod.init_db()
+
+    with db_mod.get_db() as conn:
+        versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations").fetchall()]
+        assert versions == [1]
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(items)").fetchall()]
+        assert "extra" in cols
+        assert "temp_col" not in cols
+
+
+def test_migration_rolls_back_if_existing_column_has_wrong_definition(tmp_path, monkeypatch):
+    migrations = tmp_path / "migrations"
+    migrations.mkdir()
+    (migrations / "001_schema.sql").write_text(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, extra INTEGER);",
+        encoding="utf-8",
+    )
+    (migrations / "002_upgrade.sql").write_text(
+        "ALTER TABLE items ADD COLUMN added TEXT;\n"
+        "-- Preserve legacy values only when the column has the expected definition.\n"
+        "ALTER TABLE items ADD COLUMN extra TEXT;\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(tmp_path / "migration.sqlite3"))
+    monkeypatch.setattr(db_mod, "MIGRATIONS_DIR", str(migrations))
+
+    with pytest.raises(RuntimeError, match="Migration failed 002_upgrade.sql"):
+        db_mod.init_db()
+
+    with db_mod.get_db() as conn:
+        assert [row["version"] for row in conn.execute("SELECT version FROM schema_migrations")] == [1]
+        assert {row["name"]: row["type"] for row in conn.execute("PRAGMA table_info(items)")} == {
+            "id": "INTEGER",
+            "extra": "INTEGER",
+        }
+
+
+def test_init_db_immediate_transaction(tmp_path, monkeypatch):
+    test_db = tmp_path / "test_init_db.sqlite3"
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(test_db))
+    db_mod.init_db()
+    with db_mod.get_db() as conn:
+        tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+        assert "schema_migrations" in tables
+        assert "sellers" in tables
+        assert "lots" in tables
+        assert "raw_snapshots" in tables
+
+    # Verify rollback on broken migration preserves prior schema version
+    broken_mig_dir = tmp_path / "migrations"
+    broken_mig_dir.mkdir()
+    (broken_mig_dir / "001_ok.sql").write_text("CREATE TABLE ok_items (id INTEGER PRIMARY KEY);", encoding="utf-8")
+    (broken_mig_dir / "002_fail.sql").write_text(
+        "CREATE TABLE partial_tbl (id INTEGER PRIMARY KEY); INVALID SQL SYNTAX;", encoding="utf-8"
+    )
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(tmp_path / "rollback_init.sqlite3"))
+    monkeypatch.setattr(db_mod, "MIGRATIONS_DIR", str(broken_mig_dir))
+    with pytest.raises(RuntimeError, match="Migration failed 002_fail.sql"):
+        db_mod.init_db()
+    with db_mod.get_db() as conn:
+        tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+        assert "ok_items" in tables
+        assert "partial_tbl" not in tables
+
+
+def test_init_db_fails_explicitly_when_migrations_missing(tmp_path, monkeypatch):
+    empty_migrations = tmp_path / "empty_migrations"
+    empty_migrations.mkdir()
+    monkeypatch.setattr(db_mod, "MIGRATIONS_DIR", str(empty_migrations))
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(tmp_path / "test.sqlite3"))
+
+    with pytest.raises(RuntimeError, match="No SQL migration files found"):
+        db_mod.init_db()

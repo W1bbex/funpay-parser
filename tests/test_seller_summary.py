@@ -5,6 +5,7 @@ from rich.console import Console
 import show_seller
 from funpay_analytics.models import SellerSummary
 from funpay_analytics.storage.db import get_db, init_db
+from funpay_analytics.tui import market_report
 
 
 def test_seller_summary_from_dict():
@@ -205,3 +206,99 @@ def test_show_seller_main_falls_back_to_json_report(tmp_path, monkeypatch):
     assert "Roblox" in rendered
     assert "120.00 RUB" in rendered
     assert "seller_555.json" in rendered
+
+
+def test_market_analytics_sums_nullable_review_prices(tmp_path, monkeypatch):
+    revs = [
+        {"price": 100.0},
+        {"price": None},
+        {"price": 50.0},
+        {"other": 10.0},
+    ]
+    report = [{"total_reviews": 4, "categories": {"Keys": {"reviews": revs}}}]
+    (tmp_path / "market_report_v2.json").write_text(json.dumps(report), encoding="utf-8")
+    output = StringIO()
+    monkeypatch.setattr(market_report, "console", Console(file=output, width=120, color_system=None))
+    monkeypatch.setattr("builtins.input", lambda *_: "")
+
+    market_report.show_market_analytics(tmp_path)
+
+    rendered = output.getvalue()
+    assert "Keys" in rendered
+    assert rendered.count("150.00 RUB") == 2
+
+
+def test_seller_summary_from_db_deduplicates_multiple_historical_snapshots():
+    init_db()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("INSERT INTO sellers (id, name, rating, reviews_count) VALUES (901, 'MultiSnap', 5.0, 2)")
+
+        # Snapshot 1
+        cursor.execute(
+            "INSERT INTO raw_snapshots (id, source_type, seller_id, external_id, content_sha256) VALUES (91, 'seller_snapshot_v2', 901, '901', 'sha_snap_91')"
+        )
+        cursor.execute(
+            "INSERT INTO reviews (raw_snapshot_id, review_index, seller_id, category_text, price_minor, rating) VALUES (91, 0, 901, 'Keys', 10000, 5)"
+        )
+
+        # Snapshot 2 (updated reviews for the same seller)
+        cursor.execute(
+            "INSERT INTO raw_snapshots (id, source_type, seller_id, external_id, content_sha256) VALUES (92, 'seller_snapshot_v2', 901, '901', 'sha_snap_92')"
+        )
+        cursor.execute(
+            "INSERT INTO reviews (raw_snapshot_id, review_index, seller_id, category_text, price_minor, rating) VALUES (92, 0, 901, 'Keys', 15000, 5)"
+        )
+        cursor.execute(
+            "INSERT INTO reviews (raw_snapshot_id, review_index, seller_id, category_text, price_minor, rating) VALUES (92, 1, 901, 'Keys', 25000, 5)"
+        )
+        conn.commit()
+
+        summary = SellerSummary.from_db(conn, 901)
+        assert summary is not None
+        assert len(summary.categories) == 1
+        # Only snapshot 92 should be counted: 150 + 250 = 400.0 RUB (2 reviews), NOT 100 + 150 + 250 = 500.0 RUB (3 reviews)
+        assert summary.categories[0].review_count == 2
+        assert summary.categories[0].total_rub == 400.0
+
+
+def test_seller_summary_from_db_html_profile_fallback_for_lots():
+    init_db()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("INSERT INTO sellers (id, name, rating, reviews_count) VALUES (902, 'HtmlSeller', 4.8, 0)")
+        cursor.execute(
+            "INSERT INTO raw_snapshots (id, source_type, seller_id, external_id, content_sha256) VALUES (93, 'profile', 902, '902', 'sha_snap_93')"
+        )
+        cursor.execute("INSERT INTO lots (id, seller_id, category_id) VALUES (5001, 902, '10')")
+        cursor.execute("INSERT INTO lots (id, seller_id, category_id) VALUES (5002, 902, '10')")
+        cursor.execute(
+            """
+            INSERT INTO lot_snapshots (lot_id, seller_id, native_section_name, title_raw, visible_price_minor, raw_snapshot_id)
+            VALUES (5001, 902, 'Steam Gifts', 'Gift 1', 5000, 93)
+            """
+        )
+        cursor.execute(
+            """
+            INSERT INTO lot_snapshots (lot_id, seller_id, native_section_name, title_raw, visible_price_minor, raw_snapshot_id)
+            VALUES (5002, 902, 'Steam Gifts', 'Gift 2', 8000, 93)
+            """
+        )
+        conn.commit()
+
+        summary = SellerSummary.from_db(conn, 902)
+        assert summary is not None
+        assert len(summary.categories) == 1
+        assert summary.categories[0].name == "Steam Gifts"
+        assert summary.categories[0].lot_count == 2
+
+
+def test_seller_summary_from_dict_preserves_rating():
+    data = {
+        "seller_id": "4444",
+        "username": "RatedSeller",
+        "rating": 4.85,
+        "categories": {},
+    }
+    summary = SellerSummary.from_dict(data)
+    assert summary.rating == 4.85

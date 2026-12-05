@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
+from bs4 import BeautifulSoup
 
+import funpay_analytics.storage.db as db_module
 from funpay_analytics.harvest.json_importer import import_seller_json
+from funpay_analytics.harvest.profile_harvester import import_profile_from_file, parse_profile
 from funpay_analytics.models import SellerSummary
 from funpay_analytics.parser.lot_filter import match_and_filter_lots
 from funpay_analytics.storage.db import get_db, init_db
+from parser import extract_profile_lots
 
 
 def test_json_importer_rejects_non_rub_bool_ids_and_cleans_orphan_gz(tmp_path, monkeypatch):
@@ -325,3 +331,138 @@ def test_seller_summary_from_db_orders_snapshots_by_collected_at_desc(tmp_path, 
         assert summary is not None
         assert [c.name for c in summary.categories] == ["Steam"]
         assert summary.categories[0].total_rub == 400.0
+
+
+@patch("funpay_analytics.harvest.profile_harvester.ProfilePageParser")
+def test_profile_harvester_chips_regex(mock_parser):
+    mock_parser.return_value.parse.return_value = MagicMock()
+    html = """
+    <div class="offer-list-title">
+        <a href="https://funpay.com/chips/123/">Path of Exile Валюта</a>
+    </div>
+    """
+    _, category_names = parse_profile(html)
+    assert 123 in category_names
+    assert category_names[123] == "Path of Exile Валюта"
+
+
+def test_extract_profile_lots_and_matching():
+    html = """
+    <div class="mb20">
+        <div class="offer">
+            <div class="offer-list-title">Telegram Premium</div>
+            <a class="tc-item" href="https://funpay.com/lots/offer?id=777123">
+                <div class="tc-desc">Premium 1 Year</div>
+                <div class="tc-price">1 000 ₽</div>
+                <div class="tc-amount">10 шт.</div>
+            </a>
+        </div>
+    </div>
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    lots = extract_profile_lots(soup, "12345")
+    assert len(lots) == 1
+    assert lots[0]["id"] == "777123"
+    assert lots[0]["price"] == 1000.0
+    assert lots[0]["stock"] == 10
+
+    categories_reviews = {
+        "Telegram": [{"price": 1000.0, "rating": 5, "text": "ok", "reply": None, "date": "1 мая"}]
+    }
+    categories = match_and_filter_lots(lots, categories_reviews)
+    assert "Telegram" in categories
+    assert len(categories["Telegram"]["candidate_lots"]) >= 1
+
+
+def test_profile_harvester_data_s_prefers_tc_price_over_tc_amount(tmp_path, monkeypatch):
+    test_db = str(tmp_path / "test_data_s.sqlite3")
+    test_data = str(tmp_path / "test_data_s_dir")
+    monkeypatch.setenv("FUNPAY_DB_PATH", test_db)
+    monkeypatch.setenv("FUNPAY_DATA_DIR", test_data)
+    monkeypatch.setattr(db_module, "DB_PATH", test_db)
+    db_module.init_db()
+
+    mock_profile = MagicMock()
+    mock_profile.user_id = 771122
+    mock_profile.username = "TestSeller"
+    mock_profile.status_text = "Online"
+    mock_profile.registration_date_text = "1 января 2024"
+    mock_profile.rating = None
+
+    mock_offer = MagicMock()
+    mock_offer.id = "8888"
+    mock_offer.title = "1000 Gold"
+    mock_offer.price = MagicMock(value=0.5)
+    mock_offer.raw_source = '<a class="tc-item"><div class="tc-amount" data-s="50000">50,000 шт.</div><div class="tc-price" data-s="0.5">0.50 ₽</div></a>'
+    mock_offer.auto_delivery = False
+
+    mock_profile.offers = {"chips": {777: [mock_offer]}}
+
+    html_file = tmp_path / "profile_chips.html"
+    html_file.write_text("<html><body></body></html>", encoding="utf-8")
+
+    with patch("funpay_analytics.harvest.profile_harvester.ProfilePageParser") as mock_parser_cls:
+        mock_parser = MagicMock()
+        mock_parser.parse.return_value = mock_profile
+        mock_parser_cls.return_value = mock_parser
+
+        seller_id, count = import_profile_from_file(str(html_file))
+        assert seller_id == 771122
+        assert count == 1
+
+    with db_module.get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT data_s_decimal FROM lot_snapshots WHERE lot_id=8888")
+        row = cursor.fetchone()
+        assert row is not None
+        assert row[0] == "0.5"
+
+
+def test_match_and_filter_lots_special_chars_category_does_not_match_all():
+    lots = [
+        {"section": "Steam Keys", "price": 100.0, "title": "Game key"},
+        {"section": "Discord Nitro", "price": 200.0, "title": "Nitro subscription"},
+    ]
+    categories_reviews = {
+        "***": [{"price": 100.0, "date": "1 day ago"}],
+    }
+
+    filtered = match_and_filter_lots(lots, categories_reviews)
+    assert "***" in filtered
+    assert len(filtered["***"]["candidate_lots"]) == 0
+
+
+def test_profile_harvester_conflict_owner_raises_error(tmp_path, monkeypatch):
+    init_db()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("INSERT INTO sellers (id, name) VALUES (111, 'Owner1')")
+        cursor.execute("INSERT INTO sellers (id, name) VALUES (222, 'Owner2')")
+        cursor.execute("INSERT INTO lots (id, seller_id, is_active) VALUES (77777, 111, 1)")
+        conn.commit()
+
+    html_file = tmp_path / "profile_conflict.html"
+    html_file.write_text("<html><body><div class='offer-list-title'><a>Games</a></div></body></html>", encoding="utf-8")
+
+    mock_offer = SimpleNamespace(
+        id="77777",
+        title="Conflict Item",
+        price=SimpleNamespace(value=100),
+        raw_source=None,
+        auto_delivery=False,
+    )
+    mock_parsed = SimpleNamespace(
+        user_id=222,  # Different seller attempting to claim lot 77777
+        username="Owner2",
+        status_text="Online",
+        registration_date_text="Today",
+        rating=None,
+        offers={"game": {1: [mock_offer]}},
+    )
+
+    with patch("funpay_analytics.harvest.profile_harvester.ProfilePageParser") as mock_parser_cls:
+        mock_parser_instance = mock_parser_cls.return_value
+        mock_parser_instance.parse.return_value = mock_parsed
+
+        with pytest.raises(ValueError, match="Конфликт владельца: лот 77777 уже принадлежит продавцу 111"):
+            import_profile_from_file(str(html_file))

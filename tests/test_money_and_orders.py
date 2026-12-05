@@ -1,0 +1,211 @@
+"""Tests for money parsing, minor-unit conversion, and own-orders extraction."""
+from __future__ import annotations
+
+import pytest
+from bs4 import BeautifulSoup
+
+from funpay_analytics.core import parse_price, to_price_minor
+from funpay_analytics.harvest.json_importer import _to_price_minor
+from funpay_analytics.normalize.extract_own_orders import (
+    extract_orders,
+    parse_mhtml,
+    validate_orders,
+)
+from parser import parse_lot_price
+
+
+def test_extract_own_orders_nbsp_price():
+    html = """
+    <a class="tc-item" href="https://funpay.com/orders/TEST1234/">
+        <div class="tc-order">#TEST1234</div>
+        <div class="order-desc">
+            <div>Steam Gift 1500 RUB</div>
+            <div class="text-muted">Steam, Keys</div>
+        </div>
+        <div class="tc-price tc-seller-sum"> 1\xa0500.00 <span class="unit">rub</span></div>
+    </a>
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    orders = extract_orders(soup)
+    assert len(orders) == 1
+    assert orders[0]["seller_total_minor"] == 150000
+    assert orders[0]["order_id"] == "TEST1234"
+
+
+def test_parse_plain_html(tmp_path, monkeypatch):
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path))
+    plain_html = b"""<!DOCTYPE html>
+    <html><body>
+    <a class="tc-item" href="https://funpay.com/orders/PLN1234/">
+        <div class="tc-order">#PLN1234</div>
+        <div class="order-desc"><div>Item</div><div>Category</div></div>
+        <div class="tc-price tc-seller-sum"> 100.00 <span class="unit">rub</span></div>
+    </a>
+    </body></html>"""
+    test_file = tmp_path / "plain_orders.html"
+    test_file.write_bytes(plain_html)
+
+    soup, sha, path = parse_mhtml(str(test_file))
+    assert soup is not None
+    assert len(soup.find_all("a", class_="tc-item")) == 1
+
+
+def test_parser_lot_price():
+    cases = [
+        ("1.250.00 \u20bd", 1250.0),
+        ("1,250.50 \u20bd", 1250.50),
+        ("1 250,50 \u20bd", 1250.5),
+        ("1.250,50 \u20bd", 1250.5),
+        ("99.90 \u20bd", 99.90),
+        ("500 \u20bd", 500.0),
+        ("0.50 \u20bd", 0.5),
+        ("invalid", 0.0),
+        ("", 0.0),
+    ]
+    for text, expected in cases:
+        html = f"<div class='tc-price'>{text}</div>"
+        soup = BeautifulSoup(html, "html.parser")
+        elem = soup.find("div", class_="tc-price")
+        assert parse_lot_price(elem) == expected
+
+
+def test_extract_own_orders_charset_windows_1251(tmp_path, monkeypatch):
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path))
+    cyrillic_text = bytes.fromhex("d2e5f1f2eefbe9").decode("windows-1251")
+    html_content = f"""
+    <html><body>
+    <a class="tc-item" href="https://funpay.com/orders/TEST1234/">
+        <div class="tc-order">#TEST1234</div>
+        <div class="tc-title">{cyrillic_text}</div>
+        <div class="tc-price">1 500 rub</div>
+        <div class="tc-status text-success">OK</div>
+    </a>
+    </body></html>
+    """
+
+    mhtml_body = f"""From: <Saved by Blink>
+Snapshot-Content-Location: https://funpay.com/orders/trade
+Subject: FunPay
+MIME-Version: 1.0
+Content-Type: multipart/related;
+\ttype="text/html";
+\tboundary="----=_NextPart_000_TEST"
+
+------=_NextPart_000_TEST
+Content-Type: text/html; charset="windows-1251"
+Content-Transfer-Encoding: 8bit
+
+{html_content}
+------=_NextPart_000_TEST--
+"""
+    mhtml_file = tmp_path / "orders.mhtml"
+    mhtml_file.write_bytes(mhtml_body.encode("windows-1251"))
+
+    soup, sha256, compressed = parse_mhtml(str(mhtml_file))
+    assert cyrillic_text in str(soup)
+    assert "TEST1234" in str(soup)
+
+
+def test_orders_validation_skips_without_title():
+    sample_orders = [
+        {"order_id": "1", "title_raw": "Valid Order", "seller_total_minor": 1000, "category_text": "Steam"},
+        {"order_id": "2", "title_raw": "", "seller_total_minor": 500, "category_text": "Discord"},
+        {"order_id": "3", "title_raw": "Another Valid", "seller_total_minor": 2000, "category_text": "Keys"},
+    ]
+
+    valid, errors = validate_orders(sample_orders)
+    assert len(valid) == 2
+    assert len(errors) == 0
+    assert [o["order_id"] for o in valid] == ["1", "3"]
+
+
+def test_parse_price_formats():
+    assert parse_price(150) == 150.0
+    assert parse_price(150.75) == 150.75
+    assert parse_price(None) == 0.0
+    assert parse_price("") == 0.0
+    assert parse_price("1 250,50 RUB") == 1250.50
+    assert parse_price("99.99 ₽") == 99.99
+    assert parse_price("abc") == 0.0
+
+
+def test_parse_price_handles_thousands_separators_and_currency_formats():
+    assert parse_price("1,500.50 RUB") == 1500.50
+    assert parse_price("1.500,50 ₽") == 1500.50
+    assert parse_price("10,000") == 10000.0
+    assert parse_price("10,000 ₽") == 10000.0
+    assert parse_price("150,50 ₽") == 150.50
+    assert parse_price("150.50") == 150.50
+    assert parse_price("10 000 ₽") == 10000.0
+    assert parse_price("10\xa0000,50 ₽") == 10000.50
+    assert parse_price(1500) == 1500.0
+    assert parse_price(1500.75) == 1500.75
+    assert parse_price(None) == 0.0
+    assert parse_price("") == 0.0
+    assert parse_price("invalid") == 0.0
+
+
+def test_price_minor_currency_abbreviation_with_dot():
+    assert _to_price_minor("50,25 руб.") == 5025
+    assert _to_price_minor("50.25 руб.") == 5025
+    assert _to_price_minor("1,500.50 руб.") == 150050
+    assert _to_price_minor("10,000 руб.") == 1000000
+    assert _to_price_minor("50,25 р.") == 5025
+    assert _to_price_minor("10.50 руб.") == 1050
+
+    assert parse_price("50,25 руб.") == 50.25
+    assert parse_price("50.25 руб.") == 50.25
+    assert parse_price("1,500.50 руб.") == 1500.50
+    assert parse_price("10,000 руб.") == 10000.0
+
+
+def test_extract_own_orders_mixed_separators_and_title_validation():
+    html = """
+    <a class="tc-item" href="https://funpay.com/orders/TESTCOMMAS/">
+        <div class="tc-order">#TESTCOMMAS</div>
+        <div class="order-desc">
+            <div>Discord Nitro 1 Year</div>
+            <div class="text-muted">Discord</div>
+        </div>
+        <div class="tc-price tc-seller-sum"> 1,234.56 <span class="unit">rub</span></div>
+    </a>
+    <a class="tc-item" href="https://funpay.com/orders/TESTNOTITLE/">
+        <div class="tc-order">#TESTNOTITLE</div>
+        <div class="order-desc">
+            <div></div>
+            <div class="text-muted">Empty</div>
+        </div>
+        <div class="tc-price tc-seller-sum"> 50.00 <span class="unit">rub</span></div>
+    </a>
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    orders = extract_orders(soup)
+    assert len(orders) == 2
+    assert orders[0]["seller_total_minor"] == 123456
+
+    valid, errors = validate_orders(orders)
+    assert len(valid) == 1
+    assert valid[0]["order_id"] == "TESTCOMMAS"
+    assert len(errors) == 0
+
+
+def test_price_minor_and_parse_price_units_and_formats():
+    # Units with slash
+    assert to_price_minor("10 руб. / 1 шт.") == 1000
+    assert parse_price("10 руб. / 1 шт.") == 10.0
+
+    # Multiple dots (European format)
+    assert to_price_minor("1.500.50") == 150050
+    assert parse_price("1.500.50") == 1500.50
+
+    # Boolean protection
+    with pytest.raises(ValueError, match="boolean"):
+        to_price_minor(True)
+    with pytest.raises(ValueError, match="boolean"):
+        to_price_minor(False)
+    assert parse_price(True) == 0.0
+    assert parse_price(False) == 0.0
+
+    # Normal prices
+    assert to_price_minor("250.00 ₽") == 25000
+    assert parse_price("250.00 ₽") == 250.0

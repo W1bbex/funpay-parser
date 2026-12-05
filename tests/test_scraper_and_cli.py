@@ -7,10 +7,15 @@ from io import StringIO
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError
 from rich.cells import cell_len
 from rich.console import Console
 
+import fetch_ids
+import parser as fp_parser
+import show_seller
 from funpay_analytics.engine.runner import DEFAULT_MAX_CONCURRENCY, mass_parse, parse_worker, run_pipeline
+from funpay_analytics.scraper import client as scraper_client
 from funpay_analytics.scraper.client import ScraperNotFoundError, fetch_seller_reviews
 from funpay_analytics.storage.db import get_db, init_db
 
@@ -440,3 +445,395 @@ def test_mass_parse_caps_worker_concurrency_and_validates_limit(tmp_path):
     for bad_cap in (0, -2, True):
         with pytest.raises(ValueError, match="max_concurrency"):
             asyncio.run(_run_with_cap(max_concurrency=bad_cap))
+
+
+def test_get_review_interval_zero_negative():
+    assert fp_parser.get_review_interval(0.0) is None
+    assert fp_parser.get_review_interval(-50.0) is None
+    assert fp_parser.get_review_interval(-1.0) is None
+
+
+def test_funpay_cookies_currency_rub():
+    assert fp_parser.FUNPAY_COOKIES.get("cy") == "rub"
+    assert fp_parser.FUNPAY_COOKIES.get("locale") == "ru"
+
+
+def test_show_seller_main_handles_missing_report(tmp_path, monkeypatch):
+    monkeypatch.setattr(show_seller, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(show_seller.time, "sleep", lambda *_: None)
+    output = StringIO()
+    monkeypatch.setattr(show_seller, "console", Console(file=output))
+    monkeypatch.setattr("sys.argv", ["show_seller.py", "9999999999"])
+    show_seller.main()
+    rendered = output.getvalue()
+    assert "не найден" in rendered or "Файл отчета" in rendered
+
+
+def test_parse_worker_single_bad_seller_does_not_abort_subsequent_queue(tmp_path, monkeypatch):
+    monkeypatch.setattr(fp_parser, "BASE_DIR", str(tmp_path))
+
+    async def _run():
+        queue = asyncio.Queue()
+        queue.put_nowait("bad_seller")
+        queue.put_nowait("good_seller")
+
+        library = {}
+        stats = {"parsed_count": 0, "total_reviews": 0, "errors": 0, "proxy_success": {}, "failed_count": 0}
+        retry_map = {}
+
+        async def fake_parse_profile(client, uid, *args, **kwargs):
+            if uid == "bad_seller":
+                return None
+            return {"total_reviews": 5, "categories": {}}
+
+        with patch("parser.parse_profile", side_effect=fake_parse_profile):
+            with patch("parser.requests.AsyncSession") as mock_session_cls:
+                mock_session = AsyncMock()
+                mock_session.__aenter__.return_value = mock_session
+                mock_session_cls.return_value = mock_session
+                with patch("parser.atomic_write_json", return_value=True):
+                    with patch("parser.asyncio.sleep", new=AsyncMock()):
+                        await fp_parser.parse_worker(
+                            1, "test-ip", "http://fake-proxy:8080", queue, [], library, stats, retry_map
+                        )
+
+        assert library["bad_seller"]["status"] == "failed"
+        assert library["good_seller"]["status"] == "completed"
+        assert stats["parsed_count"] == 1
+        assert queue.empty()
+
+    asyncio.run(_run())
+
+
+def test_library_read_error_aborts_without_overwriting(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(fp_parser, "BASE_DIR", str(tmp_path))
+    lib_file = tmp_path / "library_v2.json"
+    original_content = '["not", "a", "dict"]'
+    lib_file.write_text(original_content, encoding="utf-8")
+
+    success = asyncio.run(fp_parser.main_async())
+    assert success is False
+    assert lib_file.read_text(encoding="utf-8") == original_content
+
+
+def test_main_async_returns_false_on_interruption(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(fp_parser, "BASE_DIR", str(tmp_path))
+
+    async def raise_interrupt(*args, **kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(fp_parser, "mass_parse", raise_interrupt)
+    success = asyncio.run(fp_parser.main_async())
+    assert success is False
+
+
+def test_parse_worker_waits_for_peer_reenqueued_tasks(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(fp_parser, "BASE_DIR", str(tmp_path))
+
+    async def _run():
+        queue = asyncio.Queue()
+        library = {}
+        stats = {"parsed_count": 0, "total_reviews": 0, "errors": 0, "proxy_success": {}, "failed_count": 0}
+        retry_map = {}
+        active_workers = [1]  # Simulate peer worker currently in-flight
+
+        async def fake_parse_profile(client, uid, *args, **kwargs):
+            return {"total_reviews": 10, "categories": {}}
+
+        async def peer_simulator():
+            await asyncio.sleep(0.05)
+            queue.put_nowait("seller_delayed")
+            active_workers[0] = 0
+
+        with patch("parser.parse_profile", side_effect=fake_parse_profile):
+            with patch("parser.requests.AsyncSession") as mock_session_cls:
+                mock_session = AsyncMock()
+                mock_session.__aenter__.return_value = mock_session
+                mock_session_cls.return_value = mock_session
+                with patch("parser.atomic_write_json", return_value=True):
+                    with patch("parser.asyncio.sleep", new=AsyncMock()):
+                        worker_task = asyncio.create_task(
+                            fp_parser.parse_worker(1, "test-ip", None, queue, [], library, stats, retry_map, active_workers)
+                        )
+                        await peer_simulator()
+                        await worker_task
+
+        assert "seller_delayed" in library
+        assert library["seller_delayed"]["status"] == "completed"
+
+    asyncio.run(_run())
+
+
+def test_fetch_page_retries_on_empty_200_ok(tmp_path, monkeypatch):
+    call_count = 0
+
+    class MockResp:
+        def __init__(self, status_code, text):
+            self.status_code = status_code
+            self.text = text
+
+    async def fake_get(url):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            # 200 OK challenge page with no seller links
+            return MockResp(200, "<html><body><div>Verification required</div></body></html>")
+        # 200 OK real page
+        return MockResp(200, '<html><body><a href="/ru/funpay/99999"><span class="MuiChip-label">50</span></a></body></html>')
+
+    async def _run():
+        sem = asyncio.Semaphore(1)
+        good_proxies = set()
+        bad_proxies = set()
+        pool = ["http://p1:8080"]
+
+        mock_session = AsyncMock()
+        mock_session.get.side_effect = fake_get
+        mock_session.__aenter__.return_value = mock_session
+
+        with patch("fetch_ids.requests.AsyncSession", return_value=mock_session):
+            with patch("fetch_ids.asyncio.sleep", new=AsyncMock()):
+                with patch("fetch_ids.atomic_write_lines", return_value=True):
+                    res = await fetch_ids.fetch_page(1, pool, good_proxies, bad_proxies, str(tmp_path), sem)
+
+        assert res == [("99999", 50)]
+        assert call_count == 2
+
+    asyncio.run(_run())
+
+
+def test_parse_profile_handles_malformed_reviews_markup():
+    mock_client = AsyncMock()
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.text = '<html><body><span class="mr4">TestSeller</span></body></html>'
+    mock_client.get.return_value = mock_resp
+
+    with patch("parser.ReviewsParser") as mock_reviews_cls:
+        mock_parser = MagicMock()
+        mock_parser.parse.side_effect = IndexError("Malformed review node list")
+        mock_reviews_cls.return_value = mock_parser
+
+        res = asyncio.run(fp_parser.parse_profile(mock_client, "123456"))
+        assert res is None
+
+
+def test_fetch_ids_reset_queue_ignores_existing_queue_file(tmp_path):
+    q_file = tmp_path / "queue.txt"
+    q_file.write_text("999999:10\n", encoding="utf-8")
+
+    async def _test():
+        with patch("fetch_ids.load_proxies", return_value=[]):
+            with patch("fetch_ids.fetch_page", new=AsyncMock(return_value=[("12345", 50)])):
+                ok = await fetch_ids.main(target_count=20, reset_queue=True, base_dir=str(tmp_path))
+                assert ok is True
+
+    asyncio.run(_test())
+
+    content = q_file.read_text(encoding="utf-8")
+    assert "12345:50" in content
+    assert "999999" not in content
+
+
+def test_runner_parse_worker_guarantees_cleanup_on_cancel():
+    queue = asyncio.Queue()
+    queue.put_nowait("111")
+    active_workers = [0]
+
+    async def cancelled_parser(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    mock_session = AsyncMock()
+    mock_session.__aenter__.return_value = mock_session
+    mock_session_cls = MagicMock(return_value=mock_session)
+
+    async def _run():
+        task = asyncio.create_task(
+            parse_worker(
+                1,
+                "Direct",
+                None,
+                queue,
+                [],
+                {},
+                {},
+                active_workers=active_workers,
+                profile_parser=cancelled_parser,
+                session_cls=mock_session_cls,
+            )
+        )
+        await asyncio.sleep(0.01)
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(_run())
+    assert active_workers[0] == 0
+
+
+def test_runner_mass_parse_propagates_base_dir_to_worker(tmp_path):
+    q_file = tmp_path / "queue.txt"
+    q_file.write_text("222:1\n", encoding="utf-8")
+
+    passed_base_dirs = []
+
+    async def mock_worker(*args, **kwargs):
+        passed_base_dirs.append(args[9] if len(args) > 9 else kwargs.get("base_dir"))
+        queue = args[3]
+        queue.get_nowait()
+        queue.task_done()
+
+    async def _run():
+        await mass_parse(
+            {},
+            {},
+            base_dir=str(tmp_path),
+            worker_fn=mock_worker,
+            ranker=AsyncMock(return_value=[{"name": "Local", "url": None}]),
+            proxy_loader=lambda: [],
+        )
+
+    asyncio.run(_run())
+    assert len(passed_base_dirs) == 1
+    assert passed_base_dirs[0] == str(tmp_path)
+
+
+def test_client_parse_profile_retries_on_transient_network_error():
+    mock_client = AsyncMock()
+    call_count = [0]
+
+    async def mock_get(url, *args, **kwargs):
+        call_count[0] += 1
+        if call_count[0] == 1:
+            raise Exception("curl: (28) Connection timeout")
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = "<html><span class='mr4'>TestUser</span></html>"
+        return resp
+
+    mock_client.get = mock_get
+
+    async def _run():
+        mock_p = MagicMock()
+        mock_p.return_value.parse.return_value = MagicMock(user_id=123)
+        with patch("funpay_analytics.scraper.client.asyncio.sleep", new=AsyncMock()):
+            with patch("funpay_analytics.scraper.client.extract_profile_lots", return_value=[]):
+                with patch("funpay_analytics.scraper.client.fetch_seller_reviews", return_value=({}, 0)):
+                    return await scraper_client.parse_profile(mock_client, "123", reviews_parser_cls=mock_p)
+
+    res = asyncio.run(_run())
+    assert res is not None
+    assert res["username"] == "TestUser"
+    assert call_count[0] == 2
+
+
+def test_client_sec_ch_ua_platform_matches_user_agent():
+    captured_headers = []
+    mock_client = AsyncMock()
+
+    async def mock_get(url, *args, **kwargs):
+        captured_headers.append(kwargs.get("headers", {}))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = "<html><span class='mr4'>MacUser</span></html>"
+        return resp
+
+    mock_client.get = mock_get
+
+    async def _run():
+        mac_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        mock_p = MagicMock()
+        mock_p.return_value.parse.return_value = MagicMock(user_id=123)
+        with patch("funpay_analytics.scraper.client.extract_profile_lots", return_value=[]):
+            with patch("funpay_analytics.scraper.client.fetch_seller_reviews", return_value=({}, 0)):
+                await scraper_client.parse_profile(mock_client, "123", user_agent=mac_ua, reviews_parser_cls=mock_p)
+
+    asyncio.run(_run())
+    assert len(captured_headers) == 1
+    assert captured_headers[0]["Sec-Ch-Ua-Platform"] == '"macOS"'
+
+
+def test_client_parse_profile_does_not_treat_port_40400_as_http_404():
+    mock_client = AsyncMock()
+    attempts = [0]
+
+    async def mock_get(url, *args, **kwargs):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise CurlConnectionError("Failed to connect to 127.0.0.1 port 40400", code=7)
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.text = "<html><span class='mr4'>RecoveredUser</span></html>"
+        return resp
+
+    mock_client.get = mock_get
+
+    async def _run():
+        mock_p = MagicMock()
+        mock_p.return_value.parse.return_value = MagicMock(user_id=123)
+        with patch("funpay_analytics.scraper.client.asyncio.sleep", new=AsyncMock()) as mock_sleep:
+            with patch("funpay_analytics.scraper.client.extract_profile_lots", return_value=[]):
+                with patch("funpay_analytics.scraper.client.fetch_seller_reviews", return_value=({}, 0)):
+                    res = await scraper_client.parse_profile(mock_client, "123", reviews_parser_cls=mock_p)
+                    return res, mock_sleep.call_count
+
+    res, sleep_calls = asyncio.run(_run())
+    assert res is not None
+    assert res["username"] == "RecoveredUser"
+    assert attempts[0] == 2
+    assert sleep_calls == 1
+
+
+def test_client_parse_profile_404_does_not_retry_and_429_backs_off():
+    mock_client = AsyncMock()
+    calls_404 = [0]
+
+    async def mock_get_404(url, *args, **kwargs):
+        calls_404[0] += 1
+        resp = MagicMock()
+        resp.status_code = 404
+        return resp
+
+    mock_client.get = mock_get_404
+    res_404 = asyncio.run(scraper_client.parse_profile(mock_client, "404"))
+    assert res_404 is None
+    assert calls_404[0] == 1
+
+    calls_429 = [0]
+
+    async def mock_get_429(url, *args, **kwargs):
+        calls_429[0] += 1
+        resp = MagicMock()
+        resp.status_code = 429
+        return resp
+
+    mock_client.get = mock_get_429
+    sleep_delays = []
+
+    async def fake_sleep(delay):
+        sleep_delays.append(delay)
+
+    with patch("funpay_analytics.scraper.client.asyncio.sleep", side_effect=fake_sleep):
+        res_429 = asyncio.run(scraper_client.parse_profile(mock_client, "429"))
+    assert res_429 is None
+    assert calls_429[0] == 2
+    assert sleep_delays == [5.0]
+
+
+def test_run_pipeline_returns_false_when_queue_file_missing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(fp_parser, "BASE_DIR", str(tmp_path))
+
+    # Intentionally do NOT create queue.txt
+    reports_dir = tmp_path / "reports_v2"
+    reports_dir.mkdir()
+    existing_report = tmp_path / "market_report_v2.json"
+    existing_report.write_text('[{"sentinel": true}]', encoding="utf-8")
+
+    ok = asyncio.run(fp_parser.run_pipeline(base_dir=str(tmp_path)))
+    assert ok is False
+    assert existing_report.read_text(encoding="utf-8") == '[{"sentinel": true}]'

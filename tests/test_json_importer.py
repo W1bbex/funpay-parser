@@ -394,3 +394,120 @@ def test_import_batch_reviews_and_chunked_lot_owner_lookups_over_500(tmp_path):
     )
     with pytest.raises(ValueError, match="Конфликт владельца: лот 20620 уже принадлежит продавцу 333333"):
         import_seller_json(str(conflict_file))
+
+
+def test_json_importer_rejects_non_dict(tmp_path):
+    report_file = tmp_path / "bad_report.json"
+    report_file.write_text("[]", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Ожидается JSON объект продавца"):
+        import_seller_json(str(report_file))
+
+
+def test_json_importer_handles_currency_strings_and_missing_reply(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "importer_test.sqlite3")
+    monkeypatch.setenv("FUNPAY_DB_PATH", db_path)
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path / "data"))
+    init_db()
+
+    payload = {
+        "schema_version": 2,
+        "seller_id": "99901",
+        "username": "SuperSeller",
+        "currency": "RUB",
+        "categories": {
+            "Gems": {
+                "candidate_lots": [
+                    {"id": "111", "section": "Gems", "text": "100 Gems", "price": "150 ₽", "stock": 5}
+                ],
+                "reviews": [
+                    {"rating": 5, "price": "150,00 ₽", "text": "Great!", "date": "10 мая"}
+                ],
+            }
+        },
+    }
+    json_file = tmp_path / "seller.json"
+    json_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    import_seller_json(str(json_file))
+
+    with get_db() as conn:
+        lot = conn.execute("SELECT id, seller_id, is_active FROM lots WHERE id=111").fetchone()
+        assert lot[0] == 111
+        assert lot[1] == 99901
+        review = conn.execute("SELECT rating, price_minor, seller_reply FROM reviews WHERE seller_id=99901").fetchone()
+        assert review[0] == 5
+        assert review[1] == 15000
+        assert review[2] is None
+
+
+def test_json_importer_null_seller_id_conflict_avoidance(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "null_conflict.sqlite3")
+    monkeypatch.setenv("FUNPAY_DB_PATH", db_path)
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path / "data"))
+    init_db()
+
+    with get_db() as conn:
+        conn.execute("INSERT INTO lots (id, seller_id, is_active) VALUES (222, NULL, 1)")
+        conn.commit()
+
+    payload = {
+        "schema_version": 2,
+        "seller_id": "88802",
+        "username": "OwnerSeller",
+        "currency": "RUB",
+        "categories": {
+            "Coins": {
+                "candidate_lots": [
+                    {"id": "222", "section": "Coins", "text": "Gold Coin", "price": 50.0}
+                ],
+                "reviews": [],
+            }
+        },
+    }
+    json_file = tmp_path / "seller_claim.json"
+    json_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    import_seller_json(str(json_file))
+
+    with get_db() as conn:
+        lot = conn.execute("SELECT id, seller_id FROM lots WHERE id=222").fetchone()
+        assert lot[1] == 88802
+
+
+def test_json_importer_null_reviews_and_string_lot_id(tmp_path, monkeypatch):
+    test_db = tmp_path / "test_json.sqlite3"
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(test_db))
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path))
+    init_db()
+
+    payload = {
+        "schema_version": 2,
+        "seller_id": "777888",
+        "username": "SellerNullTest",
+        "currency": "RUB",
+        "categories": {
+            "Telegram": {
+                "candidate_lots": [
+                    {
+                        "id": "100500",
+                        "section": "Telegram",
+                        "text": "Telegram Premium",
+                        "price": "250,50 руб.",
+                    }
+                ],
+                "reviews": None,
+            }
+        },
+    }
+    json_file = tmp_path / "seller_null.json"
+    json_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    snapshot_id = import_seller_json(str(json_file))
+    assert snapshot_id > 0
+
+    with get_db() as conn:
+        lot = conn.execute("SELECT id, seller_id FROM lots WHERE id=100500").fetchone()
+        assert lot is not None
+        assert lot["id"] == 100500
+        assert lot["seller_id"] == 777888
