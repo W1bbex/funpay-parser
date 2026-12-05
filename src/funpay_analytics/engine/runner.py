@@ -166,10 +166,13 @@ async def parse_worker(
                     written = bool(await asyncio.to_thread(atomic_writer, report_path, res))
                     if written:
                         is_partial = bool(res.get("pagination_truncated") or res.get("status") == "partial")
-                        library[user_id] = {
+                        lib_entry: dict[str, Any] = {
                             "status": "partial" if is_partial else "completed",
                             "reviews": reviews,
                         }
+                        if res.get("truncated_by_limit"):
+                            lib_entry["truncated_by_limit"] = True
+                        library[user_id] = lib_entry
                         consecutive_errors = 0
                         stats["parsed_count"] = stats.get("parsed_count", 0) + 1
                         stats["total_reviews"] = stats.get("total_reviews", 0) + reviews

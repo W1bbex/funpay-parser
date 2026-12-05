@@ -837,3 +837,112 @@ def test_run_pipeline_returns_false_when_queue_file_missing(tmp_path, monkeypatc
     ok = asyncio.run(fp_parser.run_pipeline(base_dir=str(tmp_path)))
     assert ok is False
     assert existing_report.read_text(encoding="utf-8") == '[{"sentinel": true}]'
+
+
+def test_parse_profile_and_worker_mark_truncated_by_max_reviews(tmp_path):
+    from types import SimpleNamespace
+
+    from funpay_analytics.engine.runner import parse_worker
+    from funpay_analytics.scraper import client as scraper_client
+
+    html_profile = '<html><body><span class="mr4">LimitSeller</span></body></html>'
+
+    class _Item:
+        def __init__(self, cat: str, price: float):
+            self.date_text = "сегодня в 12:00"
+            self.category_str = cat
+            self.order_total = SimpleNamespace(value=price)
+            self.rating = 5
+            self.text = "ok"
+            self.reply = None
+
+    def _parser_factory(next_cursor, count):
+        class _P:
+            def __init__(self, _html):
+                pass
+
+            def parse(self):
+                return SimpleNamespace(
+                    user_id="777",
+                    next_review_id=next_cursor,
+                    reviews=[_Item("Keys", 10.0) for _ in range(count)],
+                )
+
+        return _P
+
+    async def _run():
+        mock_client = AsyncMock()
+        resp = MagicMock(status_code=200, text=html_profile)
+        mock_client.get = AsyncMock(return_value=resp)
+
+        # Case 1: more reviews remain in batch -> truncated_by_limit=True (not partial)
+        with patch("funpay_analytics.scraper.client.extract_profile_lots", return_value=[]):
+            res_capped = await scraper_client.parse_profile(
+                mock_client,
+                "777",
+                max_reviews=2,
+                reviews_parser_cls=_parser_factory(None, 3),
+            )
+        assert res_capped is not None
+        assert res_capped["total_reviews"] == 2
+        assert res_capped["truncated_by_limit"] is True
+        assert res_capped["max_reviews"] == 2
+        assert res_capped.get("status") != "partial"
+
+        # Case 2: exact count with no next cursor -> no truncated_by_limit flag
+        with patch("funpay_analytics.scraper.client.extract_profile_lots", return_value=[]):
+            res_exact = await scraper_client.parse_profile(
+                mock_client,
+                "777",
+                max_reviews=2,
+                reviews_parser_cls=_parser_factory(None, 2),
+            )
+        assert res_exact is not None
+        assert res_exact["total_reviews"] == 2
+        assert "truncated_by_limit" not in res_exact
+
+        # Case 3: exact count on page 1 but next_review_id exists -> truncated_by_limit=True
+        with patch("funpay_analytics.scraper.client.extract_profile_lots", return_value=[]):
+            res_next_page = await scraper_client.parse_profile(
+                mock_client,
+                "777",
+                max_reviews=2,
+                reviews_parser_cls=_parser_factory("next_123", 2),
+            )
+        assert res_next_page is not None
+        assert res_next_page["truncated_by_limit"] is True
+
+        # Case 4: worker preserves completed status and forwards truncated_by_limit to library
+        queue: asyncio.Queue[str] = asyncio.Queue()
+        await queue.put("777")
+        library: dict[str, dict] = {}
+        stats: dict = {"parsed_count": 0, "total_reviews": 0, "errors": 0, "proxy_success": {}}
+        written_files: dict[str, dict] = {}
+
+        def fake_writer(path, data):
+            written_files[path] = data
+            return True
+
+        mock_session = AsyncMock()
+        mock_session.__aenter__.return_value = mock_session
+        session_cls = MagicMock(return_value=mock_session)
+
+        await parse_worker(
+            1,
+            None,
+            None,
+            queue,
+            [],
+            library,
+            stats,
+            base_dir=str(tmp_path),
+            profile_parser=AsyncMock(return_value=res_capped),
+            session_cls=session_cls,
+            sleep_fn=AsyncMock(),
+            atomic_writer=fake_writer,
+        )
+
+        assert library["777"]["status"] == "completed"
+        assert library["777"]["truncated_by_limit"] is True
+
+    asyncio.run(_run())

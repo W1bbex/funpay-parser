@@ -94,6 +94,7 @@ async def fetch_seller_reviews(
     max_reviews: int | None = None,
     reviews_parser_cls: Any = None,
     raise_not_found: bool = False,
+    truncation_meta: dict[str, bool] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], int, bool] | None:
     """Performs pagination and collects reviews for the target seller."""
     if reviews_parser_cls is None:
@@ -101,12 +102,14 @@ async def fetch_seller_reviews(
     total_reviews = 0
     categories_reviews: dict[str, list[dict[str, Any]]] = {}
     pagination_truncated = False
+    limit_truncated = False
 
     def process_batch(batch_reviews: list[Any]) -> int:
-        nonlocal total_reviews
+        nonlocal total_reviews, limit_truncated
         count = 0
         for review in batch_reviews:
             if max_reviews is not None and total_reviews >= max_reviews:
+                limit_truncated = True
                 break
             date = (review.date_text or "").strip()
             category = review.category_str or "Неизвестно"
@@ -141,6 +144,7 @@ async def fetch_seller_reviews(
 
         if max_reviews is not None and total_reviews >= max_reviews:
             logger.info(f"[ID {user_id}] Достигнут запрошенный лимит {max_reviews:,} отзывов. Завершаем сбор.")
+            limit_truncated = True
             break
 
         post_data = {
@@ -217,11 +221,18 @@ async def fetch_seller_reviews(
         if page % 5 == 0 or (max_reviews is not None and total_reviews >= max_reviews):
             logger.info(f"[ID {user_id}] Собрано {total_reviews:,} отзывов (страница {page})...")
 
-        if added == 0 or (max_reviews is not None and total_reviews >= max_reviews):
+        if added == 0:
+            break
+        if max_reviews is not None and total_reviews >= max_reviews:
+            if next_batch.next_review_id:
+                limit_truncated = True
             break
 
         next_id = next_batch.next_review_id
         page += 1
+
+    if truncation_meta is not None:
+        truncation_meta["truncated_by_limit"] = limit_truncated
 
     return categories_reviews, total_reviews, pagination_truncated
 
@@ -310,6 +321,7 @@ async def parse_profile(
         return None
     actual_user_id = str(batch.user_id) if batch.user_id else str(user_id)
 
+    truncation_meta: dict[str, bool] = {}
     review_res = await fetch_seller_reviews(
         client,
         user_id,
@@ -320,6 +332,7 @@ async def parse_profile(
         max_reviews=max_reviews,
         reviews_parser_cls=reviews_parser_cls,
         raise_not_found=raise_not_found,
+        truncation_meta=truncation_meta,
     )
     if review_res is None:
         return None
@@ -345,4 +358,7 @@ async def parse_profile(
     if pagination_truncated:
         result["status"] = "partial"
         result["pagination_truncated"] = True
+    if truncation_meta.get("truncated_by_limit"):
+        result["truncated_by_limit"] = True
+        result["max_reviews"] = max_reviews
     return result
