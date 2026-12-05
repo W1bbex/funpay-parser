@@ -1257,10 +1257,10 @@ def test_profile_harvester_conflict_owner_raises_error(tmp_path, monkeypatch):
             import_profile_from_file(str(html_file))
 
 
-def test_raw_lake_save_snapshot_string_content_signature_a():
+def test_raw_lake_save_snapshot_string_content():
     from funpay_analytics.storage.raw_lake import save_raw_snapshot
 
-    sha256, path_rel = save_raw_snapshot("seller_snapshot_v2", "888", '{"status": "ok", "items": [1, 2, 3]}', "json")
+    sha256, path_rel = save_raw_snapshot("seller_snapshot_v2", '{"status": "ok", "items": [1, 2, 3]}', "json")
     assert len(sha256) == 64
     assert path_rel.endswith(".json.gz")
 

@@ -97,17 +97,18 @@ def test_proxy_dotted_username_with_numeric_password_not_inverted():
     assert "10.0.0.1:1080" in masked
 
 
-def test_raw_lake_short_string_signature_a_and_invalid_type(tmp_path, monkeypatch):
+def test_raw_lake_short_alphanumeric_content_uses_default_extension(tmp_path, monkeypatch):
     monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path))
 
-    sha, rel_path = save_raw_snapshot("lot", "123", "[]")
-    gz_file = tmp_path / "raw" / "lot" / f"{sha}.json.gz"
-    assert rel_path.endswith(".json.gz")
-    assert gz_file.exists()
-    assert gzip.decompress(gz_file.read_bytes()) == b"[]"
+    for payload in ("json", "abc123", "[]"):
+        sha, rel_path = save_raw_snapshot("lot", payload)
+        gz_file = tmp_path / "raw" / "lot" / f"{sha}.json.gz"
+        assert rel_path.endswith(".json.gz")
+        assert gz_file.exists()
+        assert gzip.decompress(gz_file.read_bytes()) == payload.encode("utf-8")
 
     with pytest.raises(TypeError, match="Unsupported raw snapshot content type"):
-        save_raw_snapshot("lot", {"bad": "dict"}, "json")
+        save_raw_snapshot("lot", {"bad": "dict"}, "json")  # type: ignore[arg-type]
 
 
 def test_db_split_sql_statements_empty_env_and_pragma_cleanup(tmp_path, monkeypatch):
