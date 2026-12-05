@@ -253,3 +253,144 @@ def test_migration_003_deduplication(tmp_path):
         # Проверка констрейнта
         with pytest.raises(sqlite3.IntegrityError):
             cursor.execute('''INSERT INTO lot_snapshots (lot_id, seller_id, raw_snapshot_id) VALUES (456, 123, 1)''')
+
+
+def test_import_cleans_new_gzip_on_pre_db_error_and_warns_on_unlink_oserror(tmp_path, monkeypatch):
+    import sqlite3
+    from pathlib import Path
+    import funpay_analytics.harvest.json_importer as importer_mod
+    from funpay_analytics.storage.raw_lake import get_raw_snapshot_path
+
+    contract_data = get_base_contract()
+    test_file = tmp_path / "pre_db_fail.json"
+    raw_bytes = json.dumps(contract_data).encode("utf-8")
+    test_file.write_bytes(raw_bytes)
+    snap_path = get_raw_snapshot_path("seller_snapshot_v2", raw_bytes, "json")
+
+    def failing_get_db():
+        raise sqlite3.OperationalError("db unavailable before context")
+
+    monkeypatch.setattr(importer_mod, "get_db", failing_get_db)
+
+    with pytest.raises(sqlite3.OperationalError, match="db unavailable before context"):
+        import_seller_json(str(test_file))
+    assert not snap_path.exists()
+
+    # If unlink fails with OSError, warning is logged and original exception still propagates
+    warnings: list[str] = []
+    monkeypatch.setattr(importer_mod.logger, "warning", lambda msg: warnings.append(str(msg)))
+
+    orig_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        if self == snap_path:
+            raise OSError("permission denied")
+        return orig_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+
+    with pytest.raises(sqlite3.OperationalError, match="db unavailable before context"):
+        import_seller_json(str(test_file))
+    assert len(warnings) == 1
+    assert snap_path.exists()
+
+
+def test_import_preserves_preexisting_gzip_on_error(tmp_path, monkeypatch):
+    import sqlite3
+    import funpay_analytics.harvest.json_importer as importer_mod
+    from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_snapshot
+
+    contract_data = get_base_contract()
+    test_file = tmp_path / "existing_gz.json"
+    raw_bytes = json.dumps(contract_data).encode("utf-8")
+    test_file.write_bytes(raw_bytes)
+
+    save_raw_snapshot("seller_snapshot_v2", raw_bytes, "json")
+    snap_path = get_raw_snapshot_path("seller_snapshot_v2", raw_bytes, "json")
+    assert snap_path.exists()
+    original_bytes = snap_path.read_bytes()
+
+    def failing_get_db():
+        raise sqlite3.OperationalError("db open failed")
+
+    monkeypatch.setattr(importer_mod, "get_db", failing_get_db)
+
+    with pytest.raises(sqlite3.OperationalError, match="db open failed"):
+        import_seller_json(str(test_file))
+
+    assert snap_path.exists()
+    assert snap_path.read_bytes() == original_bytes
+
+
+def test_import_batch_reviews_and_chunked_lot_owner_lookups_over_500(tmp_path):
+    lot_count = 650
+    review_count = 550
+    lots_payload = [
+        {
+            "id": str(10000 + i),
+            "section": "Steam",
+            "text": f"Lot #{i}",
+            "price": 50.0 + (i % 10),
+            "stock": i % 5,
+        }
+        for i in range(lot_count)
+    ]
+    reviews_payload = [
+        {
+            "price": 100.0 + i,
+            "rating": 5 if i % 2 == 0 else None,
+            "text": f"Review #{i}",
+            "reply": f"Reply #{i}" if i % 3 == 0 else None,
+            "date": "Сегодня",
+        }
+        for i in range(review_count)
+    ]
+    contract_data = {
+        "schema_version": 2,
+        "seller_id": "222222",
+        "username": "BatchSeller",
+        "currency": "RUB",
+        "categories": {
+            "Steam": {
+                "candidate_lots": lots_payload,
+                "reviews": reviews_payload,
+            }
+        },
+    }
+    batch_file = tmp_path / "batch_large.json"
+    batch_file.write_text(json.dumps(contract_data), encoding="utf-8")
+
+    snap_id = import_seller_json(str(batch_file))
+
+    with get_db() as conn:
+        cursor = conn.cursor()
+        assert cursor.execute("SELECT COUNT(*) FROM lots WHERE seller_id=222222").fetchone()[0] == lot_count
+        assert cursor.execute("SELECT COUNT(*) FROM lot_snapshots WHERE raw_snapshot_id=?", (snap_id,)).fetchone()[0] == lot_count
+        assert cursor.execute("SELECT COUNT(*) FROM snapshot_candidate_lots WHERE raw_snapshot_id=?", (snap_id,)).fetchone()[0] == lot_count
+        assert cursor.execute("SELECT COUNT(*) FROM reviews WHERE raw_snapshot_id=?", (snap_id,)).fetchone()[0] == review_count
+
+    # Conflict on a lot in the second >500 chunk must still be detected and rolled back
+    with get_db() as conn:
+        conn.execute("INSERT INTO sellers (id, name) VALUES (333333, 'OtherOwner')")
+        conn.execute("INSERT INTO lots (id, seller_id, is_active) VALUES (20620, 333333, 1)")
+        conn.commit()
+
+    conflict_lots = [
+        {"id": str(20000 + i), "section": "Steam", "text": f"Lot {i}", "price": 100.0}
+        for i in range(650)
+    ]
+    conflict_file = tmp_path / "batch_conflict.json"
+    conflict_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "seller_id": "444444",
+                "username": "Hijacker",
+                "currency": "RUB",
+                "categories": {"Steam": {"candidate_lots": conflict_lots, "reviews": []}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Конфликт владельца: лот 20620 уже принадлежит продавцу 333333"):
+        import_seller_json(str(conflict_file))
