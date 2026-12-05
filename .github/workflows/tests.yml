@@ -40,7 +40,7 @@ jobs:
 
     - name: Run test suite
       run: |
-        pytest -q --junitxml=junit.xml
+        pytest -q --cov=funpay_analytics --cov-report=term-missing --junitxml=junit.xml
 
     - name: Update test badge in Gist
       if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
