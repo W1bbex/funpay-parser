@@ -1,4 +1,5 @@
 from funpay_analytics.engine.runner import (
+    DEFAULT_MAX_CONCURRENCY,
     background_library_saver,
     mass_parse,
     parse_worker,
@@ -6,6 +7,7 @@ from funpay_analytics.engine.runner import (
 )
 
 __all__ = [
+    "DEFAULT_MAX_CONCURRENCY",
     "parse_worker",
     "background_library_saver",
     "mass_parse",

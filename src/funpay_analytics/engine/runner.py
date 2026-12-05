@@ -31,6 +31,8 @@ from funpay_analytics.scraper.client import (
 from funpay_analytics.scraper.proxy_pool import ping_and_rank as default_ping_and_rank
 
 
+DEFAULT_MAX_CONCURRENCY = 20
+
 _LIBRARY_WRITE_LOCKS_GUARD = threading.Lock()
 _LIBRARY_WRITE_LOCKS: dict[str, threading.Lock] = {}
 
@@ -59,6 +61,13 @@ def _write_json_locked(
 
 def _resolve_base_dir(base_dir: str | Path | None = None) -> str:
     return str(resolve_base_dir(base_dir))
+
+
+def _resolve_max_concurrency(max_concurrency: int | None) -> int:
+    effective_cap = DEFAULT_MAX_CONCURRENCY if max_concurrency is None else max_concurrency
+    if isinstance(effective_cap, bool) or not isinstance(effective_cap, int) or effective_cap < 1:
+        raise ValueError(f"max_concurrency must be an integer >= 1, got {max_concurrency!r}")
+    return effective_cap
 
 
 async def parse_worker(
@@ -299,8 +308,10 @@ async def mass_parse(
     worker_fn: Any = None,
     ranker: Any = None,
     proxy_loader: Any = None,
+    max_concurrency: int | None = None,
 ) -> list[Any] | None:
     """Orchestrates pool of async workers to drain queue.txt."""
+    effective_cap = _resolve_max_concurrency(max_concurrency)
     effective_base_dir = _resolve_base_dir(base_dir)
     queue_path = os.path.join(effective_base_dir, "queue.txt")
     if not os.path.exists(queue_path):
@@ -361,7 +372,7 @@ async def mass_parse(
     active_workers = [0]
     workers = []
 
-    for i, ip_info in enumerate(available_ips):
+    for i, ip_info in enumerate(available_ips[:effective_cap]):
         if queue.empty():
             break
 
@@ -420,8 +431,11 @@ async def mass_parse(
 async def run_pipeline(
     base_dir: str | None = None,
     mass_parser: Any = None,
+    max_concurrency: int | None = None,
 ) -> bool:
     """Main execution pipeline: loads library, runs mass_parse, and generates market summaries."""
+    if max_concurrency is not None:
+        _resolve_max_concurrency(max_concurrency)
     effective_base_dir = _resolve_base_dir(base_dir)
     if mass_parser is None:
         mass_parser = mass_parse
@@ -446,7 +460,14 @@ async def run_pipeline(
     report_save_failed = False
 
     try:
-        mass_res = await mass_parser(library, stats, base_dir=effective_base_dir)
+        mass_kwargs: dict[str, Any] = {"base_dir": effective_base_dir}
+        if max_concurrency is not None:
+            try:
+                if "max_concurrency" in inspect.signature(mass_parser).parameters:
+                    mass_kwargs["max_concurrency"] = max_concurrency
+            except (TypeError, ValueError):
+                pass
+        mass_res = await mass_parser(library, stats, **mass_kwargs)
         if mass_res is None or stats.get("missing_queue"):
             missing_input = True
     except (KeyboardInterrupt, asyncio.CancelledError):

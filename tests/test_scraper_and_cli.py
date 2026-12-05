@@ -10,7 +10,7 @@ import pytest
 from rich.cells import cell_len
 from rich.console import Console
 
-from funpay_analytics.engine.runner import mass_parse, parse_worker, run_pipeline
+from funpay_analytics.engine.runner import DEFAULT_MAX_CONCURRENCY, mass_parse, parse_worker, run_pipeline
 from funpay_analytics.scraper.client import ScraperNotFoundError, fetch_seller_reviews
 from funpay_analytics.storage.db import get_db, init_db
 
@@ -377,3 +377,66 @@ def test_parse_profile_records_collected_at_and_worker_marks_partial_on_repeated
         assert (tmp_path / "reports_v2" / "seller_909.json").exists()
 
     asyncio.run(_run_worker())
+
+
+def test_mass_parse_caps_worker_concurrency_and_validates_limit(tmp_path):
+    queue_lines = "\n".join(f"{1000 + i}:1" for i in range(70)) + "\n"
+    (tmp_path / "queue.txt").write_text(queue_lines, encoding="utf-8")
+
+    large_proxy_pool = [{"name": f"p{i}", "url": f"http://p{i}:8080"} for i in range(55)]
+
+    async def _run_with_cap(max_concurrency=None, ips=None):
+        spawned_workers: list[int] = []
+        active = 0
+        peak_active = 0
+
+        async def tracking_worker(worker_id, ip_name, proxy_url, queue, results, library, stats, *args, **kwargs):
+            nonlocal active, peak_active
+            spawned_workers.append(worker_id)
+            active += 1
+            peak_active = max(peak_active, active)
+            try:
+                await asyncio.sleep(0)
+                while not queue.empty():
+                    try:
+                        uid = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    library[uid] = {"status": "completed", "reviews": 1}
+                    queue.task_done()
+            finally:
+                active -= 1
+
+        library: dict = {}
+        stats: dict = {"parsed_count": 0, "total_reviews": 0, "errors": 0, "failed_count": 0, "proxy_success": {}}
+        await mass_parse(
+            library,
+            stats,
+            base_dir=str(tmp_path),
+            worker_fn=tracking_worker,
+            ranker=AsyncMock(return_value=ips if ips is not None else large_proxy_pool),
+            proxy_loader=lambda: [],
+            max_concurrency=max_concurrency,
+        )
+        return spawned_workers, peak_active
+
+    # Default cap limits 55 proxies to DEFAULT_MAX_CONCURRENCY (20)
+    spawned_default, peak_default = asyncio.run(_run_with_cap())
+    assert DEFAULT_MAX_CONCURRENCY == 20
+    assert len(spawned_default) == DEFAULT_MAX_CONCURRENCY
+    assert peak_default <= DEFAULT_MAX_CONCURRENCY
+
+    # Explicit smaller cap overrides default
+    spawned_custom, peak_custom = asyncio.run(_run_with_cap(max_concurrency=5))
+    assert len(spawned_custom) == 5
+    assert peak_custom <= 5
+
+    # Fewer available proxies than cap spawns only available count
+    small_pool = [{"name": f"s{i}", "url": f"http://s{i}:8080"} for i in range(4)]
+    spawned_small, _ = asyncio.run(_run_with_cap(max_concurrency=12, ips=small_pool))
+    assert len(spawned_small) == 4
+
+    # Invalid concurrency values fail fast
+    for bad_cap in (0, -2, True):
+        with pytest.raises(ValueError, match="max_concurrency"):
+            asyncio.run(_run_with_cap(max_concurrency=bad_cap))

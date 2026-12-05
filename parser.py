@@ -27,6 +27,7 @@ from utils import (
 )
 
 from funpay_analytics.engine.runner import (
+    DEFAULT_MAX_CONCURRENCY,
     background_library_saver,
     mass_parse as _core_mass_parse,
     parse_worker as _core_parse_worker,
@@ -65,6 +66,7 @@ __all__ = [
     "parse_profile",
     "ping_proxy_curl",
     "ping_and_rank",
+    "DEFAULT_MAX_CONCURRENCY",
     "parse_worker",
     "background_library_saver",
     "mass_parse",
@@ -169,6 +171,7 @@ async def mass_parse(
     worker_fn: Any = None,
     ranker: Any = None,
     proxy_loader: Any = None,
+    max_concurrency: int | None = None,
 ) -> list[Any] | None:
     """Facade for mass_parse injecting top-level mockable dependencies."""
     mod = sys.modules.get(__name__)
@@ -188,12 +191,14 @@ async def mass_parse(
         worker_fn=worker_fn,
         ranker=ranker,
         proxy_loader=proxy_loader,
+        max_concurrency=max_concurrency,
     )
 
 
 async def run_pipeline(
     base_dir: str | None = None,
     mass_parser: Any = None,
+    max_concurrency: int | None = None,
 ) -> bool:
     """Facade for run_pipeline injecting top-level mockable mass_parser."""
     mod = sys.modules.get(__name__)
@@ -205,6 +210,7 @@ async def run_pipeline(
     return await _core_run_pipeline(
         base_dir=base_dir,
         mass_parser=mass_parser,
+        max_concurrency=max_concurrency,
     )
 
 
