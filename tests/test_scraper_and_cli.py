@@ -1122,3 +1122,21 @@ def test_fetch_ids_respects_target_count_and_page_order(tmp_path):
     saved_uids = {line.split(":")[0] for line in lines}
     assert "1049" in saved_uids
     assert "1050" not in saved_uids
+
+
+def test_show_seller_accepts_profile_url(tmp_path, monkeypatch):
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(tmp_path / "seller_url.sqlite3"))
+    init_db()
+    with get_db() as conn:
+        conn.execute("INSERT INTO sellers (id, name, reviews_count) VALUES (555111, 'UrlSeller', 12)")
+        conn.commit()
+
+    out_buf = StringIO()
+    monkeypatch.setattr(show_seller, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(show_seller, "console", Console(file=out_buf, force_terminal=False))
+    monkeypatch.setattr("sys.argv", ["show_seller.py", "https://funpay.com/users/555111/"])
+    show_seller.main()
+
+    rendered = out_buf.getvalue()
+    assert "UrlSeller" in rendered
+    assert "не найден" not in rendered

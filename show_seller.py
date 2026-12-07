@@ -1,5 +1,6 @@
-import sys
 import json
+import re
+import sys
 import time
 from pathlib import Path
 
@@ -80,17 +81,24 @@ def main() -> None:
         seller_id = "14273448"
         report_file = BASE_DIR / "reports_v2" / f"seller_{seller_id}.json"
     else:
-        raw_path = Path(raw_arg)
-        is_json_path_arg = raw_path.suffix.lower() == ".json" or "/" in raw_arg or "\\" in raw_arg
+        raw_stripped = raw_arg.strip()
+        is_profile_url = bool(
+            re.match(r"^https?://", raw_stripped, re.IGNORECASE)
+            or re.search(r"funpay\.com/users/\d+", raw_stripped, re.IGNORECASE)
+        )
+        raw_path = Path(raw_stripped)
+        is_json_path_arg = not is_profile_url and (
+            raw_path.suffix.lower() == ".json" or "/" in raw_stripped or "\\" in raw_stripped
+        )
         if is_json_path_arg:
             if not raw_path.is_file():
                 console.print(f"[bold red]❌ Файл отчета {escape(str(raw_path))} не найден![/bold red]")
                 return
             report_file = raw_path
-            seller_id = extract_user_id(raw_arg)
+            seller_id = extract_user_id(raw_stripped)
             prefer_json = True
         else:
-            seller_id = extract_user_id(raw_arg)
+            seller_id = extract_user_id(raw_stripped)
             if not seller_id:
                 console.print(
                     f"[bold red]❌ Некорректный аргумент {escape(raw_arg)}: укажите числовой ID продавца, URL профиля или путь к .json.[/bold red]"
