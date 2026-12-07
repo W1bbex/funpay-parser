@@ -80,14 +80,14 @@ def show_market_analytics(base_dir: Path) -> None:
     ))
 
     table = Table(
-        title=f"[bold {FP_WHITE}]🏆 Топ-12 категорий по обороту[/bold {FP_WHITE}]",
+        title=f"[bold {FP_WHITE}]🏆 Топ-12 категорий (оценка по отзывам)[/bold {FP_WHITE}]",
         border_style=FP_BLUE,
         header_style=f"bold {FP_BLUE}"
     )
     table.add_column("№", justify="right", style=FP_BLUE)
     table.add_column("Категория", style=f"bold {FP_WHITE}")
     table.add_column("Отзывов", justify="right", style=FP_WHITE)
-    table.add_column("Оборот (выручка)", justify="right", style=f"bold {FP_BLUE}")
+    table.add_column("Оценка оборота (по отзывам)", justify="right", style=f"bold {FP_BLUE}")
 
     top_cats = sorted(categories.items(), key=lambda x: x[1]["earned"], reverse=True)[:12]
     for i, (c_name, c_stats) in enumerate(top_cats, 1):

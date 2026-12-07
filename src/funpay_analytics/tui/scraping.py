@@ -16,6 +16,7 @@ from funpay_analytics.core import (
     get_user_agent_for_browser,
     load_proxies,
     parse_price,
+    sanitize_proxy_secrets,
 )
 from funpay_analytics.scraper.client import FUNPAY_COOKIES, parse_profile
 from funpay_analytics.tui.console import FP_BLUE, FP_WHITE, async_confirm, async_input, async_prompt, console
@@ -82,7 +83,9 @@ async def run_full_pipeline(
         console.print(f"\n[bold {FP_BLUE}]2. Запуск массового параллельного парсера FunPay...[/bold {FP_BLUE}]")
         success = await parse_market()
         if success is False:
-            console.print("\n[bold red][!] Внимание: Парсинг завершился с ошибками: не все задачи в очереди были обработаны![/bold red]")
+            console.print(
+                "\n[bold red][!] Внимание: Парсинг завершился с ошибками: часть задач не удалось обработать или сохранить![/bold red]"
+            )
         else:
             console.print(f"\n[bold {FP_BLUE}]✅ Массовый парсинг завершен! Отчет обновлен в market_report_v2.json[/bold {FP_BLUE}]")
         await async_input("\nНажмите Enter для просмотра аналитики...")
@@ -115,7 +118,7 @@ async def run_single_seller_parse(base_dir: Path) -> None:
         limit_clean = limit_raw.strip()
         max_reviews = int(limit_clean) if (limit_clean.isascii() and limit_clean.isdigit()) else None
 
-        proxies = await asyncio.to_thread(load_proxies)
+        proxies = await asyncio.to_thread(load_proxies, base_dir)
         good_path = base_dir / "good_proxies.txt"
         has_good = good_path.exists() and good_path.stat().st_size > 0
         if not has_good:
@@ -152,7 +155,8 @@ async def run_single_seller_parse(base_dir: Path) -> None:
                 if res:
                     break
             except Exception as e:
-                console.print(f"[{FP_BLUE}]Сбой узла: {escape(str(e))}[/{FP_BLUE}]")
+                safe_err = sanitize_proxy_secrets(str(e), proxy)
+                console.print(f"[{FP_BLUE}]Сбой узла: {escape(safe_err)}[/{FP_BLUE}]")
 
         elapsed = time.time() - start_time
 
@@ -196,11 +200,30 @@ async def run_single_seller_parse(base_dir: Path) -> None:
         console.print(table)
 
         reports_dir = base_dir / "reports_v2"
-        reports_dir.mkdir(parents=True, exist_ok=True)
-        out_file = str(reports_dir / f"seller_{user_id}.json")
+        is_limited = bool(res.get("truncated_by_limit"))
+        is_partial = bool(res.get("pagination_truncated") or res.get("status") == "partial")
+        if is_limited:
+            limit_tag = res.get("max_reviews") if res.get("max_reviews") is not None else "limited"
+            target_dir = reports_dir / "samples"
+            out_path = target_dir / f"seller_{user_id}_limit_{limit_tag}.json"
+        elif is_partial:
+            target_dir = reports_dir / "partial"
+            out_path = target_dir / f"seller_{user_id}.json"
+        else:
+            target_dir = reports_dir
+            out_path = target_dir / f"seller_{user_id}.json"
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        out_file = str(out_path)
         safe_out_file = escape(out_file)
         if await asyncio.to_thread(atomic_write_json, out_file, res):
-            console.print(f"[{FP_BLUE}]Отчет сохранен в {safe_out_file}[/{FP_BLUE}]")
+            if is_limited or is_partial:
+                console.print(
+                    f"[{FP_BLUE}]Неполный/ограниченный снимок сохранен отдельно в {safe_out_file} "
+                    f"(основной полный отчет не перезаписан)[/{FP_BLUE}]"
+                )
+            else:
+                console.print(f"[{FP_BLUE}]Отчет сохранен в {safe_out_file}[/{FP_BLUE}]")
         else:
             console.print(f"[bold red]❌ Не удалось сохранить отчет в {safe_out_file}[/bold red]")
         await async_input("\nНажмите Enter для возврата в меню...")

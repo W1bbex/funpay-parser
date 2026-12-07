@@ -23,7 +23,7 @@ async def run_proxy_manager(base_dir: Path) -> None:
             encoding="utf-8",
         )
 
-    proxies = await asyncio.to_thread(load_proxies)
+    proxies = await asyncio.to_thread(load_proxies, base_dir)
     safe_proxy_file = escape(str(proxy_file))
 
     console.print(Panel(

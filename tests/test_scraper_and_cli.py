@@ -1140,3 +1140,41 @@ def test_show_seller_accepts_profile_url(tmp_path, monkeypatch):
     rendered = out_buf.getvalue()
     assert "UrlSeller" in rendered
     assert "не найден" not in rendered
+
+
+def test_single_seller_parse_limited_does_not_overwrite_full_report(tmp_path, monkeypatch):
+    from funpay_analytics.tui import scraping as tui_scraping
+
+    reports_dir = tmp_path / "reports_v2"
+    reports_dir.mkdir(parents=True)
+    canonical = reports_dir / "seller_1804150.json"
+    full_payload = {"seller_id": "1804150", "username": "FullSeller", "total_reviews": 1000, "categories": {}}
+    canonical.write_text(json.dumps(full_payload), encoding="utf-8")
+
+    prompts = iter(["1804150", "10"])
+    monkeypatch.setattr(tui_scraping, "async_prompt", AsyncMock(side_effect=lambda *a, **kw: next(prompts)))
+    monkeypatch.setattr(tui_scraping, "async_input", AsyncMock(return_value=""))
+    monkeypatch.setattr(tui_scraping, "load_proxies", lambda *a, **kw: [])
+    monkeypatch.setattr(tui_scraping, "console", Console(file=StringIO(), force_terminal=False))
+
+    limited_payload = {
+        "schema_version": 2,
+        "seller_id": "1804150",
+        "username": "FullSeller",
+        "total_reviews": 10,
+        "truncated_by_limit": True,
+        "max_reviews": 10,
+        "categories": {},
+    }
+    monkeypatch.setattr(tui_scraping, "parse_profile", AsyncMock(return_value=limited_payload))
+
+    mock_session = AsyncMock()
+    mock_session.__aenter__.return_value = mock_session
+    monkeypatch.setattr(tui_scraping.requests, "AsyncSession", MagicMock(return_value=mock_session))
+
+    asyncio.run(tui_scraping.run_single_seller_parse(tmp_path))
+
+    assert json.loads(canonical.read_text(encoding="utf-8"))["total_reviews"] == 1000
+    sample_file = reports_dir / "samples" / "seller_1804150_limit_10.json"
+    assert sample_file.exists()
+    assert json.loads(sample_file.read_text(encoding="utf-8"))["total_reviews"] == 10

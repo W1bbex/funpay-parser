@@ -1,6 +1,12 @@
-from unittest.mock import AsyncMock, Mock
+import asyncio
+from io import StringIO
+import json
+from unittest.mock import AsyncMock, MagicMock, Mock
+
+from rich.console import Console
 
 import main
+from funpay_analytics.tui import market_report, proxies as tui_proxies, scraping as tui_scraping
 
 
 def test_menu_dispatches_each_command_with_checkout_path(tmp_path, monkeypatch):
@@ -23,3 +29,177 @@ def test_menu_dispatches_each_command_with_checkout_path(tmp_path, monkeypatch):
     report.assert_called_once_with(tmp_path)
     seller.assert_awaited_once_with(tmp_path)
     proxies.assert_awaited_once_with(tmp_path)
+
+
+def test_single_seller_parse_sanitizes_proxy_secrets_and_uses_base_dir(tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    project = tmp_path / "project"
+    outside.mkdir()
+    project.mkdir()
+    (outside / "proxies.txt").write_text("socks5://wrong:wrongpass@9.9.9.9:1080\n", encoding="utf-8")
+    (project / "proxies.txt").write_text("socks5://secretuser:secretpass@10.0.0.1:1080\n", encoding="utf-8")
+    monkeypatch.chdir(outside)
+
+    prompts = iter(["1804150", "все"])
+    out_buf = StringIO()
+    monkeypatch.setattr(tui_scraping, "async_prompt", AsyncMock(side_effect=lambda *a, **kw: next(prompts)))
+    monkeypatch.setattr(tui_scraping, "async_input", AsyncMock(return_value=""))
+    monkeypatch.setattr(tui_scraping, "console", Console(file=out_buf, force_terminal=False, width=160))
+
+    async def failing_parse_profile(client, user_id, proxy=None, **kwargs):
+        if proxy:
+            raise RuntimeError(f"connect failed via {proxy}")
+        return None
+
+    monkeypatch.setattr(tui_scraping, "parse_profile", failing_parse_profile)
+    mock_session = AsyncMock()
+    mock_session.__aenter__.return_value = mock_session
+    monkeypatch.setattr(tui_scraping.requests, "AsyncSession", MagicMock(return_value=mock_session))
+
+    asyncio.run(tui_scraping.run_single_seller_parse(project))
+
+    rendered = out_buf.getvalue()
+    assert "10.0.0.1:1080" in rendered
+    assert "secretpass" not in rendered
+    assert "secretuser" not in rendered
+    assert "9.9.9.9" not in rendered
+
+
+def test_proxy_manager_loads_proxies_from_base_dir(tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    project = tmp_path / "project"
+    outside.mkdir()
+    project.mkdir()
+    (outside / "proxies.txt").write_text("1.1.1.1:8080\n", encoding="utf-8")
+    (project / "proxies.txt").write_text("2.2.2.2:8080\n3.3.3.3:8080\n", encoding="utf-8")
+    monkeypatch.chdir(outside)
+
+    out_buf = StringIO()
+    monkeypatch.setattr(tui_proxies, "console", Console(file=out_buf, force_terminal=False, width=160))
+    monkeypatch.setattr(tui_proxies, "async_prompt", AsyncMock(return_value="0"))
+
+    asyncio.run(tui_proxies.run_proxy_manager(project))
+
+    rendered = out_buf.getvalue()
+    assert "2 прокси" in rendered
+
+
+def test_market_report_labels_estimated_turnover(tmp_path, monkeypatch):
+    report = [{"total_reviews": 1, "categories": {"Keys": {"reviews": [{"price": 100.0}]}}}]
+    (tmp_path / "market_report_v2.json").write_text(json.dumps(report), encoding="utf-8")
+
+    out_buf = StringIO()
+    monkeypatch.setattr(market_report, "console", Console(file=out_buf, width=140, color_system=None))
+    monkeypatch.setattr("builtins.input", lambda *_: "")
+
+    market_report.show_market_analytics(tmp_path)
+
+    rendered = out_buf.getvalue()
+    assert "Оценка оборота (по отзывам)" in rendered
+    assert "Оборот (выручка)" not in rendered
+
+
+def test_run_full_pipeline_existing_queue_and_error_branches(tmp_path, monkeypatch):
+    import pytest
+
+    out_buf = StringIO()
+    monkeypatch.setattr(tui_scraping, "console", Console(file=out_buf, force_terminal=False, width=140))
+    monkeypatch.setattr(tui_scraping, "async_input", AsyncMock(return_value=""))
+    shown_dirs: list[object] = []
+    monkeypatch.setattr(tui_scraping, "show_market_analytics", lambda d: shown_dirs.append(d))
+
+    # 1. Existing queue accepted -> skips collect_sellers, runs parse_market -> success
+    (tmp_path / "queue.txt").write_text("101:5\n", encoding="utf-8")
+    monkeypatch.setattr(tui_scraping, "async_confirm", AsyncMock(return_value=True))
+    collect_mock = AsyncMock(return_value=True)
+    parse_mock = AsyncMock(return_value=True)
+
+    asyncio.run(tui_scraping.run_full_pipeline(tmp_path, collect_sellers=collect_mock, parse_market=parse_mock))
+    collect_mock.assert_not_awaited()
+    parse_mock.assert_awaited_once()
+    assert shown_dirs == [tmp_path]
+    assert "Массовый парсинг завершен" in out_buf.getvalue()
+
+    # 2. Failed pages retry fails -> cancels mass parse
+    (tmp_path / "queue.txt").unlink()
+    (tmp_path / "failed_pages.txt").write_text("3\n", encoding="utf-8")
+    monkeypatch.setattr(tui_scraping, "async_confirm", AsyncMock(return_value=True))
+    collect_fail = AsyncMock(return_value=False)
+    parse_skipped = AsyncMock(return_value=True)
+    out_buf.truncate(0)
+    out_buf.seek(0)
+
+    asyncio.run(tui_scraping.run_full_pipeline(tmp_path, collect_sellers=collect_fail, parse_market=parse_skipped))
+    collect_fail.assert_awaited_once_with(use_failed_only=True)
+    parse_skipped.assert_not_awaited()
+    assert "Массовый парсинг отменен" in out_buf.getvalue()
+
+    # 3. Fresh fetch succeeds, parse_market returns False -> warning displayed, analytics still opens
+    (tmp_path / "failed_pages.txt").unlink()
+    monkeypatch.setattr(tui_scraping, "async_prompt", AsyncMock(return_value="50"))
+    collect_ok = AsyncMock(return_value=True)
+    parse_fail = AsyncMock(return_value=False)
+    out_buf.truncate(0)
+    out_buf.seek(0)
+
+    asyncio.run(tui_scraping.run_full_pipeline(tmp_path, collect_sellers=collect_ok, parse_market=parse_fail))
+    collect_ok.assert_awaited_once_with(target_count=50, reset_queue=False)
+    assert "завершился с ошибками" in out_buf.getvalue()
+
+    # 4. KeyboardInterrupt propagates cleanly
+    monkeypatch.setattr(tui_scraping, "async_prompt", AsyncMock(side_effect=KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(tui_scraping.run_full_pipeline(tmp_path, collect_sellers=collect_ok, parse_market=parse_fail))
+
+
+def test_single_seller_parse_rejects_nickname_and_propagates_interrupt(tmp_path, monkeypatch):
+    import pytest
+
+    out_buf = StringIO()
+    monkeypatch.setattr(tui_scraping, "console", Console(file=out_buf, force_terminal=False, width=140))
+    monkeypatch.setattr(tui_scraping, "async_input", AsyncMock(return_value=""))
+
+    monkeypatch.setattr(tui_scraping, "async_prompt", AsyncMock(return_value="NotANumericId"))
+    asyncio.run(tui_scraping.run_single_seller_parse(tmp_path))
+    assert "текстовый никнейм" in out_buf.getvalue()
+
+    monkeypatch.setattr(tui_scraping, "async_prompt", AsyncMock(side_effect=KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(tui_scraping.run_single_seller_parse(tmp_path))
+
+
+def test_proxy_manager_calibrates_writes_good_proxies_and_handles_write_error(tmp_path, monkeypatch):
+    import pytest
+
+    out_buf = StringIO()
+    monkeypatch.setattr(tui_proxies, "console", Console(file=out_buf, force_terminal=False, width=160))
+    monkeypatch.setattr(tui_proxies, "async_input", AsyncMock(return_value=""))
+    monkeypatch.setattr(tui_proxies, "async_prompt", AsyncMock(return_value="1"))
+    monkeypatch.setattr(
+        tui_proxies,
+        "ping_and_rank",
+        AsyncMock(
+            return_value=[
+                {"name": "1.2.3.4:8080", "url": "http://1.2.3.4:8080", "ping": 0.15},
+                {"name": "Родной IP", "url": None, "ping": 999.0},
+            ]
+        ),
+    )
+
+    asyncio.run(tui_proxies.run_proxy_manager(tmp_path))
+
+    assert (tmp_path / "proxies.txt").exists()
+    assert (tmp_path / "good_proxies.txt").read_text(encoding="utf-8").strip() == "http://1.2.3.4:8080"
+    assert "Сохранено 1 рабочих прокси" in out_buf.getvalue()
+
+    # Write failure branch
+    out_buf.truncate(0)
+    out_buf.seek(0)
+    monkeypatch.setattr(tui_proxies, "atomic_write_lines", lambda *a, **kw: False)
+    asyncio.run(tui_proxies.run_proxy_manager(tmp_path))
+    assert "Не удалось записать good_proxies.txt" in out_buf.getvalue()
+
+    # Calibration cancellation propagates
+    monkeypatch.setattr(tui_proxies, "ping_and_rank", AsyncMock(side_effect=KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(tui_proxies.run_proxy_manager(tmp_path))
