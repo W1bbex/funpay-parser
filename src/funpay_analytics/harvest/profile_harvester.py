@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 from bs4 import BeautifulSoup
 from funpayparsers.parsers import ProfilePageParser
 from funpay_analytics.storage.db import get_db
-from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_snapshot
+from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_snapshot_with_status
 
 _DATA_S_PATTERNS = (
     re.compile(r'<div[^>]*class="[^"]*tc-price[^"]*"[^>]*data-s="([\d.]+)"'),
@@ -70,8 +71,7 @@ def import_profile_from_file(file_path: str) -> tuple[Any, int]:
         raise ValueError("Не удалось определить ID продавца из HTML")
 
     raw_snap_path = get_raw_snapshot_path('profile', file_bytes, 'html')
-    raw_existed_before = raw_snap_path.exists()
-    content_sha256, compressed_path = save_raw_snapshot('profile', file_bytes, 'html')
+    content_sha256, compressed_path, raw_created_by_me = save_raw_snapshot_with_status('profile', file_bytes, 'html')
 
     profile_data, category_names = parse_profile(html_content, profile_data=profile_data)
 
@@ -101,14 +101,20 @@ def import_profile_from_file(file_path: str) -> tuple[Any, int]:
 
             rating = profile_data.rating.stars if (profile_data.rating and profile_data.rating.stars is not None) else None
             reviews_count = profile_data.rating.reviews_amount if profile_data.rating else 0
+            observed_at_utc = datetime.now(timezone.utc).isoformat()
 
             cursor.execute('''
-                INSERT INTO sellers (id, name, status, registered_at, rating, reviews_count)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO sellers (id, name, status, registered_at, rating, reviews_count, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name, status=excluded.status, registered_at=excluded.registered_at,
-                rating=excluded.rating, reviews_count=excluded.reviews_count
-            ''', (seller_id, username, status, reg_date_text, rating, reviews_count))
+                rating=excluded.rating, reviews_count=excluded.reviews_count,
+                last_seen_at=CASE
+                    WHEN sellers.last_seen_at IS NULL OR sellers.last_seen_at < excluded.last_seen_at
+                    THEN excluded.last_seen_at
+                    ELSE sellers.last_seen_at
+                END
+            ''', (seller_id, username, status, reg_date_text, rating, reviews_count, observed_at_utc))
 
             cursor.execute('UPDATE lots SET is_active=0 WHERE seller_id=?', (seller_id,))
 
@@ -169,9 +175,22 @@ def import_profile_from_file(file_path: str) -> tuple[Any, int]:
 
         except Exception:
             conn.rollback()
-            if not raw_existed_before and raw_snap_path.exists():
+            if raw_created_by_me and raw_snap_path.exists():
+                has_ref = False
                 try:
-                    raw_snap_path.unlink()
-                except OSError:
-                    pass
+                    with get_db() as check_conn:
+                        has_ref = (
+                            check_conn.execute(
+                                "SELECT 1 FROM raw_snapshots WHERE source_type = 'profile' AND content_sha256 = ? LIMIT 1",
+                                (content_sha256,),
+                            ).fetchone()
+                            is not None
+                        )
+                except Exception:
+                    has_ref = False
+                if not has_ref:
+                    try:
+                        raw_snap_path.unlink()
+                    except OSError:
+                        pass
             raise

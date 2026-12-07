@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from dataclasses import dataclass, field
 from typing import Any
@@ -64,6 +65,8 @@ class SellerSummary:
     rating: float | None = None
     source: str = "sqlite"
     categories: list[CategorySummary] = field(default_factory=list)
+    is_complete: bool = True
+    completeness_status: str = "complete"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SellerSummary:
@@ -128,6 +131,18 @@ class SellerSummary:
             except (TypeError, ValueError):
                 rating = None
 
+        is_partial = bool(data.get("pagination_truncated") or data.get("status") == "partial")
+        is_limited = bool(data.get("truncated_by_limit"))
+        if is_partial:
+            completeness_status = "partial"
+            is_complete = False
+        elif is_limited:
+            completeness_status = "limited"
+            is_complete = False
+        else:
+            completeness_status = "complete"
+            is_complete = True
+
         categories.sort(key=lambda c: c.total_rub, reverse=True)
         return cls(
             seller_id=seller_id,
@@ -136,6 +151,8 @@ class SellerSummary:
             rating=rating,
             source="json",
             categories=categories,
+            is_complete=is_complete,
+            completeness_status=completeness_status,
         )
 
     @classmethod
@@ -154,34 +171,53 @@ class SellerSummary:
         rating = float(seller_row[2]) if seller_row[2] is not None else None
         total_reviews = int(seller_row[3]) if seller_row[3] is not None else 0
 
-        # Aggregate reviews from the latest completed/non-empty valid review/JSON snapshot
+        # Aggregate reviews from the latest complete snapshot (falling back to partial/limited only if no complete exists)
         snapshot_order_expr = """COALESCE(
             strftime('%Y-%m-%d %H:%M:%f', CASE WHEN json_valid(rs.metadata_json) THEN json_extract(rs.metadata_json, '$.collected_at') END),
-            CASE WHEN json_valid(rs.metadata_json) THEN json_extract(rs.metadata_json, '$.collected_at') END,
             strftime('%Y-%m-%d %H:%M:%f', rs.fetched_at_utc),
             rs.fetched_at_utc,
             strftime('%Y-%m-%d %H:%M:%f', rs.created_at_utc),
             rs.created_at_utc
         )"""
+        completeness_rank_expr = """CASE
+            WHEN rs.parser_status = 'success' THEN 2
+            WHEN COALESCE(rs.parser_status, 'pending') NOT IN ('failed', 'error', 'partial', 'limited') THEN 1
+            ELSE 0
+        END"""
         cursor.execute(
             f"""
-            SELECT rs.id
+            SELECT rs.id, rs.parser_status, rs.metadata_json
             FROM raw_snapshots rs
             WHERE rs.seller_id = ?
               AND rs.source_type IN ('seller_snapshot_v2', 'reviews')
               AND (
-                  rs.parser_status = 'success'
+                  rs.parser_status IN ('success', 'partial', 'limited')
                   OR (
                       COALESCE(rs.parser_status, 'pending') NOT IN ('failed', 'error')
                       AND EXISTS (SELECT 1 FROM reviews r WHERE r.raw_snapshot_id = rs.id)
                   )
               )
-            ORDER BY {snapshot_order_expr} DESC, rs.id DESC LIMIT 1
+            ORDER BY {completeness_rank_expr} DESC, {snapshot_order_expr} DESC, rs.id DESC LIMIT 1
             """,
             (seller_id,),
         )
         review_snap_row = cursor.fetchone()
+        is_complete = True
+        completeness_status = "complete"
         if review_snap_row is not None:
+            snap_status = review_snap_row[1]
+            snap_meta_raw = review_snap_row[2]
+            if snap_status in ("partial", "limited"):
+                is_complete = False
+                completeness_status = str(snap_status)
+            elif isinstance(snap_meta_raw, str) and snap_meta_raw:
+                try:
+                    meta_obj = json.loads(snap_meta_raw)
+                    if isinstance(meta_obj, dict) and meta_obj.get("is_complete") is False:
+                        is_complete = False
+                        completeness_status = "partial" if meta_obj.get("is_partial") else "limited"
+                except ValueError:
+                    pass
             cursor.execute(
                 """
                 SELECT category_text, COUNT(*) as rev_c, COALESCE(SUM(price_minor), 0) as sum_minor
@@ -209,7 +245,7 @@ class SellerSummary:
                       JOIN raw_snapshots rs ON rs.id = r2.raw_snapshot_id
                       WHERE r2.seller_id = ?
                         AND COALESCE(rs.parser_status, 'pending') NOT IN ('failed', 'error')
-                      ORDER BY {snapshot_order_expr} DESC, r2.raw_snapshot_id DESC LIMIT 1
+                      ORDER BY {completeness_rank_expr} DESC, {snapshot_order_expr} DESC, r2.raw_snapshot_id DESC LIMIT 1
                   )
                   AND r.category_text IS NOT NULL
                 GROUP BY r.category_text
@@ -229,7 +265,7 @@ class SellerSummary:
             WHERE rs.seller_id = ?
               AND rs.source_type IN ('seller_snapshot_v2', 'profile')
               AND (
-                  rs.parser_status = 'success'
+                  rs.parser_status IN ('success', 'partial', 'limited')
                   OR (
                       COALESCE(rs.parser_status, 'pending') NOT IN ('failed', 'error')
                       AND (
@@ -238,7 +274,7 @@ class SellerSummary:
                       )
                   )
               )
-            ORDER BY {snapshot_order_expr} DESC, rs.id DESC LIMIT 1
+            ORDER BY {completeness_rank_expr} DESC, {snapshot_order_expr} DESC, rs.id DESC LIMIT 1
             """,
             (seller_id,),
         )
@@ -295,4 +331,6 @@ class SellerSummary:
             rating=rating,
             source="sqlite",
             categories=categories,
+            is_complete=is_complete,
+            completeness_status=completeness_status,
         )

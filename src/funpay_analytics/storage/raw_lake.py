@@ -44,6 +44,18 @@ def save_raw_snapshot(
     extension: str = "json",
 ) -> tuple[str, str]:
     """Saves raw snapshot compressed with gzip and addressed by SHA-256."""
+    content_sha256, compressed_path_relative, _ = save_raw_snapshot_with_status(
+        source_type, content, extension=extension
+    )
+    return content_sha256, compressed_path_relative
+
+
+def save_raw_snapshot_with_status(
+    source_type: str,
+    content: str | bytes | bytearray,
+    extension: str = "json",
+) -> tuple[str, str, bool]:
+    """Saves raw snapshot compressed with gzip and returns (sha256, relative_path, created_by_caller)."""
     content_bytes = _encode_content_bytes(content)
 
     safe_source = _sanitize_path_component(source_type, default="misc")
@@ -62,21 +74,29 @@ def save_raw_snapshot(
     else:
         compressed_path_relative = f"data/raw/{safe_source}/{file_name}"
 
+    created_by_caller = False
     if not file_path.exists():
         temp_path = file_path.with_name(f"{file_name}.tmp.{secrets.token_hex(4)}")
         try:
             with gzip.open(temp_path, "wb") as f:
                 f.write(content_bytes)
-            os.replace(temp_path, file_path)
-        except Exception:
+            try:
+                os.link(temp_path, file_path)
+                created_by_caller = True
+            except FileExistsError:
+                created_by_caller = False
+            except OSError:
+                if not file_path.exists():
+                    os.replace(temp_path, file_path)
+                    created_by_caller = True
+        finally:
             if temp_path.exists():
                 try:
                     temp_path.unlink()
                 except OSError:
                     pass
-            raise
 
-    return content_sha256, compressed_path_relative
+    return content_sha256, compressed_path_relative, created_by_caller
 
 
 def get_raw_snapshot_path(source_type: str, content: str | bytes | bytearray, extension: str = "json") -> Path:
@@ -88,4 +108,9 @@ def get_raw_snapshot_path(source_type: str, content: str | bytes | bytearray, ex
     return get_data_dir() / "raw" / safe_source / f"{content_sha256}.{safe_ext}.gz"
 
 
-__all__ = ["get_data_dir", "get_raw_snapshot_path", "save_raw_snapshot"]
+__all__ = [
+    "get_data_dir",
+    "get_raw_snapshot_path",
+    "save_raw_snapshot",
+    "save_raw_snapshot_with_status",
+]

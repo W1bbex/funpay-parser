@@ -511,3 +511,212 @@ def test_json_importer_null_reviews_and_string_lot_id(tmp_path, monkeypatch):
         assert lot is not None
         assert lot["id"] == 100500
         assert lot["seller_id"] == 777888
+
+
+def test_incomplete_json_preserves_full_snapshot_and_reviews_count(tmp_path):
+    from funpay_analytics.models import SellerSummary
+
+    full_payload = {
+        "schema_version": 2,
+        "seller_id": "505050",
+        "username": "CompleteSeller",
+        "currency": "RUB",
+        "total_reviews": 10,
+        "collected_at": "2026-12-01T10:00:00Z",
+        "categories": {
+            "Steam": {
+                "reviews": [{"price": 300.0, "rating": 5, "text": "Full", "date": "вчера"}],
+                "candidate_lots": [{"id": "7001", "section": "Steam", "text": "Full Lot", "price": 300.0}],
+            }
+        },
+    }
+    limited_payload = {
+        "schema_version": 2,
+        "seller_id": "505050",
+        "username": "CompleteSeller",
+        "currency": "RUB",
+        "total_reviews": 2,
+        "truncated_by_limit": True,
+        "max_reviews": 2,
+        "collected_at": "2026-12-02T10:00:00Z",
+        "categories": {
+            "Steam": {
+                "reviews": [{"price": 50.0, "rating": 5, "text": "Sample", "date": "сегодня"}],
+                "candidate_lots": [],
+            }
+        },
+    }
+    full_file = tmp_path / "full.json"
+    limited_file = tmp_path / "limited.json"
+    full_file.write_text(json.dumps(full_payload), encoding="utf-8")
+    limited_file.write_text(json.dumps(limited_payload), encoding="utf-8")
+
+    import_seller_json(str(full_file))
+    limited_snap_id = import_seller_json(str(limited_file))
+
+    with get_db() as conn:
+        snap = conn.execute(
+            "SELECT parser_status, metadata_json FROM raw_snapshots WHERE id = ?", (limited_snap_id,)
+        ).fetchone()
+        assert snap["parser_status"] == "limited"
+        assert json.loads(snap["metadata_json"])["is_complete"] is False
+
+        seller = conn.execute("SELECT reviews_count FROM sellers WHERE id = 505050").fetchone()
+        assert seller["reviews_count"] == 10
+
+        summary = SellerSummary.from_db(conn, 505050)
+        assert summary is not None
+        assert summary.is_complete is True
+        assert summary.completeness_status == "complete"
+        assert summary.total_reviews == 10
+        assert summary.categories[0].total_rub == 300.0
+
+    # Seller with only a partial snapshot returns it marked as incomplete
+    partial_only = {
+        "schema_version": 2,
+        "seller_id": "606060",
+        "username": "PartialOnly",
+        "currency": "RUB",
+        "status": "partial",
+        "pagination_truncated": True,
+        "total_reviews": 1,
+        "collected_at": "2026-12-02T11:00:00Z",
+        "categories": {
+            "Keys": {"reviews": [{"price": 99.0, "rating": 5, "text": "Part", "date": "сегодня"}], "candidate_lots": []}
+        },
+    }
+    partial_file = tmp_path / "partial_only.json"
+    partial_file.write_text(json.dumps(partial_only), encoding="utf-8")
+    import_seller_json(str(partial_file))
+
+    with get_db() as conn:
+        partial_summary = SellerSummary.from_db(conn, 606060)
+        assert partial_summary is not None
+        assert partial_summary.is_complete is False
+        assert partial_summary.completeness_status == "partial"
+
+
+def test_import_rejects_invalid_collected_at_and_normalizes_utc(tmp_path):
+    from funpay_analytics.models import SellerSummary
+
+    bad_payload = get_base_contract()
+    bad_payload["collected_at"] = "zzz-invalid-timestamp"
+    bad_file = tmp_path / "bad_date.json"
+    bad_file.write_text(json.dumps(bad_payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="collected_at"):
+        import_seller_json(str(bad_file))
+
+    tz_payload = {
+        "schema_version": 2,
+        "seller_id": "707070",
+        "username": "TzSeller",
+        "currency": "RUB",
+        "collected_at": "2026-12-05T15:00:00+03:00",
+        "categories": {
+            "Steam": {"reviews": [{"price": 250.0, "rating": 5, "text": "UTC", "date": "сегодня"}], "candidate_lots": []}
+        },
+    }
+    tz_file = tmp_path / "tz.json"
+    tz_file.write_text(json.dumps(tz_payload), encoding="utf-8")
+    snap_id = import_seller_json(str(tz_file))
+
+    with get_db() as conn:
+        meta = json.loads(
+            conn.execute("SELECT metadata_json FROM raw_snapshots WHERE id = ?", (snap_id,)).fetchone()[0]
+        )
+        assert meta["collected_at"] == "2026-12-05T12:00:00+00:00"
+
+        # Legacy unparseable collected_at in metadata_json must not outrank valid ISO timestamp
+        conn.execute(
+            """
+            INSERT INTO raw_snapshots (source_type, external_id, seller_id, content_sha256, parser_status, metadata_json, fetched_at_utc, created_at_utc)
+            VALUES ('seller_snapshot_v2', '707070', 707070, 'legacy_bad_date', 'success', ?, '2026-12-01 00:00:00', '2026-12-01 00:00:00')
+            """,
+            (json.dumps({"collected_at": "zzz-corrupt"}),),
+        )
+        bad_snap_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            """
+            INSERT INTO reviews (raw_snapshot_id, review_index, seller_id, rating, text_content, category_text, price_minor)
+            VALUES (?, 0, 707070, 5, 'Old', 'Steam', 1000)
+            """,
+            (bad_snap_id,),
+        )
+        conn.commit()
+        summary = SellerSummary.from_db(conn, 707070)
+        assert summary is not None
+        assert summary.categories[0].total_rub == 250.0
+
+
+def test_older_json_does_not_reactivate_inactive_lots(tmp_path):
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO sellers (id, name, reviews_count, last_seen_at) VALUES (808080, 'NewerSeller', 5, '2026-12-05T12:00:00+00:00')"
+        )
+        conn.execute("INSERT INTO lots (id, seller_id, is_active) VALUES (60019736, 808080, 0)")
+        conn.commit()
+
+    old_payload = get_base_contract()
+    old_payload["seller_id"] = "808080"
+    old_payload["collected_at"] = "2026-12-01T12:00:00+00:00"
+    old_file = tmp_path / "old.json"
+    old_file.write_text(json.dumps(old_payload), encoding="utf-8")
+
+    snap_id = import_seller_json(str(old_file))
+    with get_db() as conn:
+        lot_row = conn.execute("SELECT is_active FROM lots WHERE id = 60019736").fetchone()
+        assert lot_row["is_active"] == 0
+        link_cnt = conn.execute(
+            "SELECT COUNT(*) FROM snapshot_candidate_lots WHERE raw_snapshot_id = ? AND lot_id = 60019736",
+            (snap_id,),
+        ).fetchone()[0]
+        assert link_cnt > 0
+
+
+def test_rollback_preserves_raw_gzip_when_committed_by_peer(tmp_path, monkeypatch):
+    import hashlib
+    import sqlite3
+    import funpay_analytics.harvest.json_importer as importer_mod
+    from funpay_analytics.storage.raw_lake import get_raw_snapshot_path
+
+    payload = get_base_contract()
+    payload["seller_id"] = "919191"
+    raw_bytes = json.dumps(payload).encode("utf-8")
+    test_file = tmp_path / "peer_race.json"
+    test_file.write_bytes(raw_bytes)
+    snap_path = get_raw_snapshot_path("seller_snapshot_v2", raw_bytes, "json")
+    sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+    # Simulate peer committing DB row for the same content_sha256 before our rollback cleanup runs
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO raw_snapshots (source_type, external_id, seller_id, content_sha256, parser_status) VALUES ('seller_snapshot_v2', '919191', 919191, ?, 'success')",
+            (sha256,),
+        )
+        conn.commit()
+
+    monkeypatch.setattr(
+        importer_mod,
+        "save_raw_snapshot_with_status",
+        lambda src, content, extension="json": (sha256, str(snap_path), True),
+    )
+    snap_path.parent.mkdir(parents=True, exist_ok=True)
+    snap_path.write_bytes(b"committed-gzip")
+
+    orig_get_db = importer_mod.get_db
+
+    def fail_on_first_write():
+        # First call inside import raises, subsequent check in _has_db_snapshot_reference uses real DB
+        fail_on_first_write.calls += 1
+        if fail_on_first_write.calls == 1:
+            raise sqlite3.OperationalError("simulated tx failure")
+        return orig_get_db()
+
+    fail_on_first_write.calls = 0
+    monkeypatch.setattr(importer_mod, "get_db", fail_on_first_write)
+
+    with pytest.raises(sqlite3.OperationalError, match="simulated tx failure"):
+        import_seller_json(str(test_file))
+
+    assert snap_path.exists()

@@ -4,10 +4,23 @@ from datetime import datetime, timezone
 from funpay_analytics.core import logger, to_price_minor
 from funpay_analytics.models import CandidateLotDict
 from funpay_analytics.storage.db import get_db
-from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_snapshot
+from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_snapshot_with_status
 
 _to_price_minor = to_price_minor
 _LOT_LOOKUP_CHUNK_SIZE = 500
+
+
+def _has_db_snapshot_reference(source_type: str, content_sha256: str) -> bool:
+    """Returns True if any committed raw_snapshots row references the given SHA-256."""
+    try:
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM raw_snapshots WHERE source_type = ? AND content_sha256 = ? LIMIT 1",
+                (source_type, content_sha256),
+            ).fetchone()
+            return row is not None
+    except Exception:
+        return False
 
 
 def _parse_iso_datetime(val: object) -> datetime | None:
@@ -83,10 +96,13 @@ def import_seller_json(file_path):
         raise ValueError("Отсутствует или некорректен объект categories")
 
     raw_collected_at = data.get("collected_at")
-    if not isinstance(raw_collected_at, str) or not raw_collected_at.strip():
+    if raw_collected_at is None or (isinstance(raw_collected_at, str) and not raw_collected_at.strip()):
         collected_at = datetime.now(timezone.utc).isoformat()
     else:
-        collected_at = raw_collected_at.strip()
+        parsed_collected_dt = _parse_iso_datetime(raw_collected_at)
+        if parsed_collected_dt is None:
+            raise ValueError(f"Некорректная дата collected_at: {raw_collected_at!r}")
+        collected_at = parsed_collected_dt.isoformat()
 
     # Валидация и сбор лотов
     # Один lot_id может прийти из разных категорий.
@@ -186,6 +202,13 @@ def import_seller_json(file_path):
                 "price_minor": price_minor
             })
 
+    is_partial = bool(data.get("pagination_truncated") or data.get("status") == "partial")
+    truncated_by_limit = bool(data.get("truncated_by_limit"))
+    raw_max_reviews = data.get("max_reviews")
+    max_reviews = raw_max_reviews if (type(raw_max_reviews) is int and raw_max_reviews >= 0) else None
+    is_complete = not is_partial and not truncated_by_limit
+    parser_status = "partial" if is_partial else ("limited" if truncated_by_limit else "success")
+
     raw_total_reviews = data.get("total_reviews")
     if isinstance(raw_total_reviews, int) and not isinstance(raw_total_reviews, bool) and raw_total_reviews >= 0:
         reviews_count = raw_total_reviews
@@ -194,11 +217,23 @@ def import_seller_json(file_path):
 
     # Все валидации пройдены, теперь сохраняем на диск
     raw_snap_path = get_raw_snapshot_path('seller_snapshot_v2', file_bytes, 'json')
-    raw_existed_before = raw_snap_path.exists()
-    content_sha256, compressed_path = save_raw_snapshot('seller_snapshot_v2', file_bytes, 'json')
+    content_sha256, compressed_path, raw_created_by_me = save_raw_snapshot_with_status(
+        'seller_snapshot_v2', file_bytes, 'json'
+    )
 
     try:
-        metadata = json.dumps({"currency": currency, "collected_at": collected_at})
+        meta_payload: dict[str, object] = {
+            "currency": currency,
+            "collected_at": collected_at,
+            "is_complete": is_complete,
+        }
+        if is_partial:
+            meta_payload["is_partial"] = True
+        if truncated_by_limit:
+            meta_payload["truncated_by_limit"] = True
+        if max_reviews is not None:
+            meta_payload["max_reviews"] = max_reviews
+        metadata = json.dumps(meta_payload)
         with get_db() as conn:
             try:
                 cursor = conn.cursor()
@@ -208,8 +243,10 @@ def import_seller_json(file_path):
                     INSERT INTO raw_snapshots (source_type, external_id, seller_id, content_sha256, compressed_path, parser_status, parser_version, metadata_json)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(source_type, external_id, content_sha256) DO UPDATE SET
-                    parser_status='success', compressed_path=excluded.compressed_path
-                ''', ('seller_snapshot_v2', str(seller_id), seller_id, content_sha256, compressed_path, 'success', 'v2', metadata))
+                    parser_status=excluded.parser_status,
+                    compressed_path=excluded.compressed_path,
+                    metadata_json=excluded.metadata_json
+                ''', ('seller_snapshot_v2', str(seller_id), seller_id, content_sha256, compressed_path, parser_status, 'v2', metadata))
 
                 cursor.execute('''
                     SELECT id FROM raw_snapshots
@@ -220,9 +257,10 @@ def import_seller_json(file_path):
                     raise Exception("Не удалось получить ID raw_snapshot")
                 snapshot_id = snapshot_row[0]
 
-                # Обновление продавца (только если снимок не старше текущего last_seen_at)
-                cursor.execute("SELECT last_seen_at FROM sellers WHERE id=?", (seller_id,))
+                # Обновление продавца (только если снимок не старше текущего last_seen_at / профиля)
+                cursor.execute("SELECT last_seen_at, reviews_count FROM sellers WHERE id=?", (seller_id,))
                 existing_seller = cursor.fetchone()
+                should_update_seller = True
                 if existing_seller is None:
                     cursor.execute(
                         "INSERT INTO sellers (id, name, reviews_count, last_seen_at) VALUES (?, ?, ?, ?)",
@@ -230,18 +268,39 @@ def import_seller_json(file_path):
                     )
                 else:
                     existing_last_seen = existing_seller[0]
-                    should_update_seller = True
+                    existing_reviews_count = existing_seller[1]
+                    new_dt = _parse_iso_datetime(collected_at)
+
                     if isinstance(existing_last_seen, str) and existing_last_seen.strip():
-                        new_dt = _parse_iso_datetime(collected_at)
                         old_dt = _parse_iso_datetime(existing_last_seen)
                         if new_dt is not None and old_dt is not None:
                             should_update_seller = new_dt >= old_dt
                         else:
                             should_update_seller = collected_at >= existing_last_seen.strip()
+
+                    # Также учитываем более свежий снимок HTML-профиля, чтобы старый JSON не реактивировал снятые лоты
+                    cursor.execute(
+                        """
+                        SELECT COALESCE(fetched_at_utc, created_at_utc)
+                        FROM raw_snapshots
+                        WHERE seller_id = ? AND source_type = 'profile' AND parser_status = 'success'
+                        ORDER BY COALESCE(fetched_at_utc, created_at_utc) DESC, id DESC LIMIT 1
+                        """,
+                        (seller_id,),
+                    )
+                    latest_profile_row = cursor.fetchone()
+                    if should_update_seller and latest_profile_row and latest_profile_row[0] and new_dt is not None:
+                        prof_dt = _parse_iso_datetime(str(latest_profile_row[0]).replace(" ", "T"))
+                        if prof_dt is not None and new_dt < prof_dt:
+                            should_update_seller = False
+
                     if should_update_seller:
+                        next_reviews_count = (
+                            reviews_count if (is_complete or existing_reviews_count is None) else existing_reviews_count
+                        )
                         cursor.execute(
                             "UPDATE sellers SET name=?, reviews_count=?, last_seen_at=? WHERE id=?",
-                            (username, reviews_count, collected_at, seller_id),
+                            (username, next_reviews_count, collected_at, seller_id),
                         )
 
                 # Проверка владельцев лотов батчами и вставка уникальных лотов
@@ -265,14 +324,24 @@ def import_seller_json(file_path):
                                 f"Конфликт владельца: лот {lot_id} уже принадлежит продавцу {existing_owner}"
                             )
 
-                    cursor.executemany(
-                        '''
-                        INSERT INTO lots (id, seller_id, is_active)
-                        VALUES (?, ?, 1)
-                        ON CONFLICT(id) DO UPDATE SET is_active=1, seller_id=excluded.seller_id
-                        ''',
-                        [(lot_id, seller_id) for lot_id in lot_ids],
-                    )
+                    if existing_seller is None or should_update_seller:
+                        cursor.executemany(
+                            '''
+                            INSERT INTO lots (id, seller_id, is_active)
+                            VALUES (?, ?, 1)
+                            ON CONFLICT(id) DO UPDATE SET is_active=1, seller_id=excluded.seller_id
+                            ''',
+                            [(lot_id, seller_id) for lot_id in lot_ids],
+                        )
+                    else:
+                        cursor.executemany(
+                            '''
+                            INSERT INTO lots (id, seller_id, is_active)
+                            VALUES (?, ?, 0)
+                            ON CONFLICT(id) DO UPDATE SET seller_id=COALESCE(lots.seller_id, excluded.seller_id)
+                            ''',
+                            [(lot_id, seller_id) for lot_id in lot_ids],
+                        )
 
                     cursor.executemany(
                         '''
@@ -347,7 +416,7 @@ def import_seller_json(file_path):
                 conn.rollback()
                 raise
     except Exception:
-        if not raw_existed_before and raw_snap_path.exists():
+        if raw_created_by_me and raw_snap_path.exists() and not _has_db_snapshot_reference("seller_snapshot_v2", content_sha256):
             try:
                 raw_snap_path.unlink()
             except OSError as unlink_err:
