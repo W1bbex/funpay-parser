@@ -1098,3 +1098,27 @@ def test_mass_parse_forwards_base_dir_to_load_proxies(tmp_path, monkeypatch):
         )
     )
     assert received_proxies == [["http://10.0.0.2:9090"]]
+
+
+def test_fetch_ids_cli_main_exits_nonzero_on_failure(monkeypatch):
+    monkeypatch.setattr(fetch_ids, "main", AsyncMock(return_value=False))
+    with pytest.raises(SystemExit) as exc_info:
+        fetch_ids.cli_main()
+    assert exc_info.value.code == 1
+
+
+def test_fetch_ids_respects_target_count_and_page_order(tmp_path):
+    async def fake_fetch_page(page, *args, **kwargs):
+        base = (page - 1) * 20
+        return [(str(1000 + base + i), 500 - (base + i)) for i in range(20)]
+
+    with patch("fetch_ids.load_proxies", return_value=[]):
+        with patch("fetch_ids.fetch_page", side_effect=fake_fetch_page):
+            ok = asyncio.run(fetch_ids.main(target_count=50, reset_queue=True, base_dir=str(tmp_path)))
+
+    assert ok is True
+    lines = [line.strip() for line in (tmp_path / "queue.txt").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 50
+    saved_uids = {line.split(":")[0] for line in lines}
+    assert "1049" in saved_uids
+    assert "1050" not in saved_uids

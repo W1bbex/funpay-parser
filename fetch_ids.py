@@ -280,6 +280,7 @@ async def worker(
     results: list[Any],
     failed_pages: list[int],
     proxy_errors: dict[str, int],
+    results_by_page: dict[int, list[tuple[str, int]]] | None = None,
 ) -> None:
     while True:
         try:
@@ -290,6 +291,8 @@ async def worker(
         ids = await fetch_page(page, pool, good_proxies, bad_proxies, base_dir, proxy_errors=proxy_errors)
         if ids:
             results.append(ids)
+            if results_by_page is not None:
+                results_by_page[page] = ids
         else:
             failed_pages.append(page)
 
@@ -370,13 +373,24 @@ async def main(
         queue.put_nowait(page)
 
     results: list[Any] = []
+    results_by_page: dict[int, list[tuple[str, int]]] = {}
     failed_pages: list[int] = []
     proxy_errors: dict[str, int] = {}
 
     num_workers = min(15, len(pool)) if pool else 1
     workers = [
         asyncio.create_task(
-            worker(queue, pool, good_proxies, bad_proxies, effective_base_dir, results, failed_pages, proxy_errors)
+            worker(
+                queue,
+                pool,
+                good_proxies,
+                bad_proxies,
+                effective_base_dir,
+                results,
+                failed_pages,
+                proxy_errors,
+                results_by_page=results_by_page,
+            )
         )
         for _ in range(num_workers)
     ]
@@ -390,9 +404,20 @@ async def main(
         await asyncio.gather(*workers, return_exceptions=True)
         raise
 
-    for ids in results:
-        for uid, count in ids:
-            all_ids[uid] = count
+    new_ids: dict[str, int] = {}
+    for page in sorted(results_by_page):
+        for uid, count in results_by_page[page]:
+            if uid in new_ids:
+                new_ids[uid] = max(new_ids[uid], count)
+                continue
+            if not use_failed_only and target_count is not None and len(new_ids) >= target_count:
+                break
+            new_ids[uid] = count
+        if not use_failed_only and target_count is not None and len(new_ids) >= target_count:
+            break
+
+    for uid, count in new_ids.items():
+        all_ids[uid] = count
 
     logger.info(f"Собрано уникальных продавцов в очереди: {len(all_ids)}")
 
@@ -424,7 +449,12 @@ async def main(
     return False
 
 
-if __name__ == "__main__":
+def cli_main() -> None:
     if os.name == "nt":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-    asyncio.run(main())
+    if not asyncio.run(main()):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    cli_main()
