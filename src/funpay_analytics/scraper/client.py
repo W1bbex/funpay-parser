@@ -184,9 +184,9 @@ async def fetch_seller_reviews(
                     )
                     return None
                 if isinstance(e, ScraperNotFoundError) or status_code == 404:
-                    logger.warning(f"[ID {user_id}] Профиль не найден (404) на стр {page} пагинации.")
-                    if raise_not_found:
-                        raise ScraperNotFoundError() from e
+                    logger.warning(
+                        f"[ID {user_id}] Страница отзывов вернула 404 на стр {page} пагинации; прерываем сбор."
+                    )
                     return None
                 if isinstance(e, ScraperRateLimitError) or status_code == 429:
                     if attempt < 3:
@@ -222,6 +222,12 @@ async def fetch_seller_reviews(
             logger.info(f"[ID {user_id}] Собрано {total_reviews:,} отзывов (страница {page})...")
 
         if added == 0:
+            if next_batch.next_review_id and not (max_reviews is not None and total_reviews >= max_reviews):
+                logger.warning(
+                    f"[ID {user_id}] Страница {page} пагинации вернула 0 отзывов при наличии курсора "
+                    f"{next_batch.next_review_id!r}."
+                )
+                pagination_truncated = True
             break
         if max_reviews is not None and total_reviews >= max_reviews:
             if next_batch.next_review_id:

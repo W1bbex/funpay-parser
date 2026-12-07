@@ -946,3 +946,83 @@ def test_parse_profile_and_worker_mark_truncated_by_max_reviews(tmp_path):
         assert library["777"]["truncated_by_limit"] is True
 
     asyncio.run(_run())
+
+
+def test_parse_profile_404_on_reviews_pagination_does_not_mark_not_found(tmp_path):
+    from types import SimpleNamespace
+
+    client = AsyncMock()
+    client.get.return_value = MagicMock(status_code=200, text="<span class='mr4'>LiveSeller</span>")
+    client.post.return_value = MagicMock(status_code=404)
+
+    parser_cls = MagicMock()
+    parser_cls.return_value.parse.return_value = SimpleNamespace(
+        user_id="321",
+        next_review_id="cur_1",
+        reviews=[],
+    )
+
+    async def _run():
+        with patch("funpay_analytics.scraper.client.asyncio.sleep", new=AsyncMock()):
+            res = await scraper_client.parse_profile(
+                client, "321", reviews_parser_cls=parser_cls, raise_not_found=True
+            )
+        assert res is None
+
+        queue: asyncio.Queue[str] = asyncio.Queue()
+        queue.put_nowait("321")
+        library: dict = {}
+        stats: dict = {"parsed_count": 0, "total_reviews": 0, "errors": 0, "failed_count": 0, "proxy_success": {}}
+        mock_session = AsyncMock()
+        mock_session.__aenter__.return_value = mock_session
+
+        async def _call_real_parse(sess, uid, **kw):
+            return await scraper_client.parse_profile(client, uid, reviews_parser_cls=parser_cls, **kw)
+
+        await parse_worker(
+            1,
+            "direct",
+            None,
+            queue,
+            [],
+            library,
+            stats,
+            base_dir=str(tmp_path),
+            profile_parser=_call_real_parse,
+            session_cls=MagicMock(return_value=mock_session),
+            sleep_fn=AsyncMock(),
+        )
+        assert library["321"]["status"] == "failed"
+        assert stats.get("not_found_count", 0) == 0
+
+    asyncio.run(_run())
+
+
+def test_fetch_seller_reviews_empty_page_with_cursor_marks_pagination_truncated():
+    from types import SimpleNamespace
+
+    class _Item:
+        date_text = "Сегодня"
+        category_str = "Steam"
+        order_total = SimpleNamespace(value=50.0)
+        rating = 5
+        text = "ok"
+        reply = None
+
+    client = AsyncMock()
+    client.get.return_value = MagicMock(status_code=200, text="<span class='mr4'>Seller</span>")
+    client.post.return_value = MagicMock(status_code=200, text="<html></html>")
+
+    parser_cls = MagicMock()
+    parser_cls.return_value.parse.side_effect = [
+        SimpleNamespace(user_id="654", next_review_id="cur_1", reviews=[_Item()]),
+        SimpleNamespace(user_id="654", next_review_id="cur_2", reviews=[]),
+    ]
+
+    with patch("funpay_analytics.scraper.client.asyncio.sleep", new=AsyncMock()):
+        res = asyncio.run(scraper_client.parse_profile(client, "654", reviews_parser_cls=parser_cls))
+
+    assert res is not None
+    assert res["status"] == "partial"
+    assert res["pagination_truncated"] is True
+    assert res["total_reviews"] == 1
