@@ -161,18 +161,21 @@ async def parse_worker(
                     logger.info(f"[ID {user_id}] ⚡ Скорость: {rps:.1f} о/с (Всего: {elapsed:.1f} с)")
 
                     reports_dir = os.path.join(effective_base_dir, "reports_v2")
-                    await asyncio.to_thread(os.makedirs, reports_dir, exist_ok=True)
-                    report_path = os.path.join(reports_dir, f"seller_{user_id}.json")
+                    report_path, is_canonical_target = await asyncio.to_thread(
+                        _resolve_worker_report_path, reports_dir, user_id, res, library
+                    )
+                    await asyncio.to_thread(os.makedirs, os.path.dirname(report_path), exist_ok=True)
                     written = bool(await asyncio.to_thread(atomic_writer, report_path, res))
                     if written:
                         is_partial = bool(res.get("pagination_truncated") or res.get("status") == "partial")
-                        lib_entry: dict[str, Any] = {
-                            "status": "partial" if is_partial else "completed",
-                            "reviews": reviews,
-                        }
-                        if res.get("truncated_by_limit"):
-                            lib_entry["truncated_by_limit"] = True
-                        library[user_id] = lib_entry
+                        if is_canonical_target:
+                            lib_entry: dict[str, Any] = {
+                                "status": "partial" if is_partial else "completed",
+                                "reviews": reviews,
+                            }
+                            if res.get("truncated_by_limit"):
+                                lib_entry["truncated_by_limit"] = True
+                            library[user_id] = lib_entry
                         consecutive_errors = 0
                         stats["parsed_count"] = stats.get("parsed_count", 0) + 1
                         stats["total_reviews"] = stats.get("total_reviews", 0) + reviews
@@ -181,7 +184,7 @@ async def parse_worker(
                         proxy_success[p_key] = proxy_success.get(p_key, 0) + 1
                     else:
                         logger.error(
-                            f"[Воркер {worker_id} | IP: {ip_name}] Ошибка записи файла отчета reports_v2/seller_{user_id}.json"
+                            f"[Воркер {worker_id} | IP: {ip_name}] Ошибка записи файла отчета {report_path}"
                         )
 
                 if not not_found and (not res or not written):
@@ -243,6 +246,61 @@ async def background_library_saver(
             logger.debug("Фоновое сохранение library_v2.json выполнено.")
         else:
             logger.warning("Фоновое сохранение library_v2.json не удалось.")
+
+
+def _has_valid_seller_report(reports_dir: str, uid: str) -> bool:
+    """Checks that a seller's canonical JSON report exists and contains a valid JSON object."""
+    report_path = os.path.join(reports_dir, f"seller_{uid}.json")
+    if not os.path.isfile(report_path):
+        return False
+    try:
+        with open(report_path, encoding="utf-8") as f:
+            payload = json.load(f)
+        return isinstance(payload, dict)
+    except Exception:
+        return False
+
+
+def _is_full_report_payload(payload: Any) -> bool:
+    """Returns True when a report dict represents a complete, non-truncated seller snapshot."""
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("truncated_by_limit"):
+        return False
+    if payload.get("pagination_truncated") or payload.get("status") == "partial":
+        return False
+    return True
+
+
+def _resolve_worker_report_path(
+    reports_dir: str,
+    user_id: str,
+    res: dict[str, Any],
+    library: dict[str, Any],
+) -> tuple[str, bool]:
+    """Selects target path for a worker report without overwriting an existing full report."""
+    canonical_path = os.path.join(reports_dir, f"seller_{user_id}.json")
+    is_partial = bool(res.get("pagination_truncated") or res.get("status") == "partial")
+    is_limited = bool(res.get("truncated_by_limit"))
+
+    if not is_partial and not is_limited:
+        return canonical_path, True
+
+    existing_full = False
+    if os.path.isfile(canonical_path):
+        try:
+            with open(canonical_path, encoding="utf-8") as f:
+                existing_full = _is_full_report_payload(json.load(f))
+        except Exception:
+            existing_full = False
+    elif library.get(user_id, {}).get("status") == "completed" and not library.get(user_id, {}).get("truncated_by_limit"):
+        existing_full = True
+
+    if existing_full:
+        subdir = "samples" if is_limited else "partial"
+        return os.path.join(reports_dir, subdir, f"seller_{user_id}.json"), False
+
+    return canonical_path, True
 
 
 def _load_and_dedup_queue_sync(queue_path: str) -> tuple[list[dict[str, Any]], bool]:
@@ -334,11 +392,27 @@ async def mass_parse(
         logger.warning(f"Не удалось перезаписать дедуплицированный {queue_path}.")
 
     logger.info(f"Загружено {len(all_sellers)} продавцов из очереди.")
-    top_ids = [
-        s
-        for s in all_sellers
-        if library.get(str(s["uid"]), {}).get("status") not in ("completed", "not_found")
-    ]
+    reports_dir = os.path.join(effective_base_dir, "reports_v2")
+
+    def _should_skip_seller(uid: str) -> bool:
+        entry = library.get(uid, {})
+        status = entry.get("status")
+        if status == "not_found":
+            return True
+        if status == "completed":
+            if entry.get("truncated_by_limit"):
+                return False
+            if _has_valid_seller_report(reports_dir, uid):
+                return True
+            logger.warning(
+                f"Продавец {uid} отмечен completed в библиотеке, но файл отчета отсутствует или поврежден. Перепарсим."
+            )
+            return False
+        return False
+
+    top_ids = await asyncio.to_thread(
+        lambda: [s for s in all_sellers if not _should_skip_seller(str(s["uid"]))]
+    )
     logger.info(f"К парсингу (осталось): {len(top_ids)} чел.")
 
     if not top_ids:
@@ -350,7 +424,26 @@ async def mass_parse(
     for s in top_ids[:10]:
         logger.info(f"  ID {s['uid']} - {s['count']} отзывов")
 
-    proxy_list = await asyncio.to_thread(proxy_loader)
+    loader_accepts_base_dir = False
+    try:
+        loader_params = inspect.signature(proxy_loader).parameters
+        loader_accepts_base_dir = "base_dir" in loader_params or any(
+            p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            )
+            for p in loader_params.values()
+        )
+    except (TypeError, ValueError):
+        loader_accepts_base_dir = False
+
+    if loader_accepts_base_dir:
+        proxy_list = await asyncio.to_thread(proxy_loader, effective_base_dir)
+    else:
+        proxy_list = await asyncio.to_thread(proxy_loader)
 
     available_ips = await ranker(proxy_list)
 
@@ -523,6 +616,8 @@ async def run_pipeline(
         logger.info(f"Средняя скорость:              {avg_speed:.1f} о/с")
         logger.info(f"Самая отзывчивая категория:    {best_cat_count}")
         logger.info(f"Самый стабильный прокси:       {hide_proxy_credentials(best_proxy)}")
+        if stats.get("failed_count", 0) > 0:
+            logger.warning(f"Неудачных продавцов (превышен лимит попыток): {stats['failed_count']}")
         if stats.get("unprocessed_count", 0) > 0:
             logger.error(f"Необработанных продавцов (сбой воркеров): {stats['unprocessed_count']}")
         logger.info("========================================")
@@ -531,6 +626,6 @@ async def run_pipeline(
         return False
     if stats.get("unprocessed_count", 0) > 0:
         return False
-    if stats.get("failed_count", 0) > 0 and stats.get("parsed_count", 0) == 0:
+    if stats.get("failed_count", 0) > 0:
         return False
     return True

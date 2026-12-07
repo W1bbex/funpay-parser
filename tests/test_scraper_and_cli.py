@@ -1026,3 +1026,75 @@ def test_fetch_seller_reviews_empty_page_with_cursor_marks_pagination_truncated(
     assert res["status"] == "partial"
     assert res["pagination_truncated"] is True
     assert res["total_reviews"] == 1
+
+
+def test_run_pipeline_returns_false_on_partial_failures(tmp_path):
+    (tmp_path / "queue.txt").write_text("1:1\n2:1\n", encoding="utf-8")
+
+    async def fake_mass_parse(library, stats, base_dir=None):
+        stats["parsed_count"] = 1
+        stats["failed_count"] = 1
+        stats["unprocessed_count"] = 0
+        return []
+
+    ok = asyncio.run(run_pipeline(base_dir=str(tmp_path), mass_parser=fake_mass_parse))
+    assert ok is False
+
+
+def test_mass_parse_requeues_completed_seller_when_report_missing(tmp_path):
+    (tmp_path / "queue.txt").write_text("888:10\n", encoding="utf-8")
+    seen_uids: list[str] = []
+
+    async def fake_worker(worker_id, ip_name, proxy_url, queue, results, library, stats, *args, **kwargs):
+        while not queue.empty():
+            uid = queue.get_nowait()
+            seen_uids.append(uid)
+            library[uid] = {"status": "completed", "reviews": 10}
+            queue.task_done()
+
+    library = {"888": {"status": "completed", "reviews": 10}}
+    stats: dict = {"parsed_count": 0, "total_reviews": 0, "errors": 0, "failed_count": 0, "proxy_success": {}}
+    asyncio.run(
+        mass_parse(
+            library,
+            stats,
+            base_dir=str(tmp_path),
+            worker_fn=fake_worker,
+            ranker=AsyncMock(return_value=[{"name": "direct", "url": None}]),
+            proxy_loader=lambda: [],
+        )
+    )
+    assert seen_uids == ["888"]
+
+
+def test_mass_parse_forwards_base_dir_to_load_proxies(tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    custom = tmp_path / "custom"
+    outside.mkdir()
+    custom.mkdir()
+    (outside / "proxies.txt").write_text("10.0.0.1:8080\n", encoding="utf-8")
+    (custom / "proxies.txt").write_text("10.0.0.2:9090\n", encoding="utf-8")
+    (custom / "queue.txt").write_text("42:1\n", encoding="utf-8")
+    monkeypatch.chdir(outside)
+
+    received_proxies: list[list[str]] = []
+
+    async def fake_ranker(proxy_list):
+        received_proxies.append(list(proxy_list))
+        return [{"name": "direct", "url": None}]
+
+    async def fake_worker(worker_id, ip_name, proxy_url, queue, results, library, stats, *args, **kwargs):
+        while not queue.empty():
+            queue.get_nowait()
+            queue.task_done()
+
+    asyncio.run(
+        mass_parse(
+            {},
+            {},
+            base_dir=str(custom),
+            worker_fn=fake_worker,
+            ranker=fake_ranker,
+        )
+    )
+    assert received_proxies == [["http://10.0.0.2:9090"]]

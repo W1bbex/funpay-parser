@@ -9,6 +9,8 @@ def test_mass_parse_uses_project_queue_from_another_working_directory(tmp_path, 
     project.mkdir()
     outside.mkdir()
     (project / "queue.txt").write_text("123:1\n", encoding="utf-8")
+    (project / "reports_v2").mkdir()
+    (project / "reports_v2" / "seller_123.json").write_text('{"total_reviews": 1, "categories": {}}', encoding="utf-8")
     monkeypatch.setattr(parser, "BASE_DIR", str(project))
     monkeypatch.chdir(outside)
 
