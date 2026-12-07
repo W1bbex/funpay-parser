@@ -106,17 +106,49 @@ Content-Transfer-Encoding: 8bit
     assert "TEST1234" in str(soup)
 
 
-def test_orders_validation_skips_without_title():
+def test_orders_validation_rejects_missing_title_and_allows_empty_placeholder(tmp_path, monkeypatch):
+    from funpay_analytics.normalize.extract_own_orders import import_orders
+    from funpay_analytics.storage.db import init_db
+    import funpay_analytics.storage.db as db_module
+
+    temp_db = str(tmp_path / "orders_val.sqlite3")
+    monkeypatch.setenv("FUNPAY_DB_PATH", temp_db)
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(db_module, "DB_PATH", temp_db)
+    init_db()
+
     sample_orders = [
         {"order_id": "1", "title_raw": "Valid Order", "seller_total_minor": 1000, "category_text": "Steam"},
         {"order_id": "2", "title_raw": "", "seller_total_minor": 500, "category_text": "Discord"},
+        {"order_id": None, "title_raw": "", "seller_total_minor": None, "category_text": None},
         {"order_id": "3", "title_raw": "Another Valid", "seller_total_minor": 2000, "category_text": "Keys"},
     ]
 
     valid, errors = validate_orders(sample_orders)
     assert len(valid) == 2
-    assert len(errors) == 0
     assert [o["order_id"] for o in valid] == ["1", "3"]
+    assert len(errors) == 1
+    assert "title_raw" in errors[0]
+
+    html_file = tmp_path / "orders_missing_title.html"
+    html_file.write_text(
+        """<html><body>
+        <a class="tc-item" href="https://funpay.com/orders/OK1/">
+            <div class="tc-order">#OK1</div>
+            <div class="order-desc"><div>Valid Item</div><div>Steam</div></div>
+            <div class="tc-price tc-seller-sum">100.00 rub</div>
+        </a>
+        <a class="tc-item" href="https://funpay.com/orders/NOTITLE/">
+            <div class="tc-order">#NOTITLE</div>
+            <div class="order-desc"><div>   </div><div>Steam</div></div>
+            <div class="tc-price tc-seller-sum">50.00 rub</div>
+        </a>
+        </body></html>""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="title_raw"):
+        import_orders(str(html_file), allow_partial=False)
+    assert import_orders(str(html_file), allow_partial=True) == 1
 
 
 def test_parse_price_formats():
@@ -186,7 +218,8 @@ def test_extract_own_orders_mixed_separators_and_title_validation():
     valid, errors = validate_orders(orders)
     assert len(valid) == 1
     assert valid[0]["order_id"] == "TESTCOMMAS"
-    assert len(errors) == 0
+    assert len(errors) == 1
+    assert "title_raw" in errors[0]
 
 
 def test_price_minor_and_parse_price_units_and_formats():

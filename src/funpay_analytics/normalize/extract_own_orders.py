@@ -135,12 +135,23 @@ def validate_orders(orders):
     errors = []
     valid = []
     for idx, o in enumerate(orders):
-        if not o.get('title_raw'):
+        has_any_order_signal = any(
+            [
+                bool(o.get('order_id')),
+                o.get('seller_total_minor') is not None,
+                bool(o.get('currency_error')),
+                bool(o.get('category_text')),
+            ]
+        )
+        title_raw = (o.get('title_raw') or '').strip() if isinstance(o.get('title_raw'), str) else ''
+        if not title_raw and not has_any_order_signal:
             continue
 
         missing = []
         if not o.get('order_id'):
             missing.append('order_id')
+        if not title_raw:
+            missing.append('title_raw')
         if o.get('seller_total_minor') is None:
             missing.append('seller_total_minor')
         if not o.get('category_text'):
