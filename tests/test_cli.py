@@ -1,0 +1,117 @@
+"""Behavioral tests for funpay_analytics.cli entrypoints and error handling."""
+from __future__ import annotations
+
+import json
+from unittest.mock import patch
+
+import pytest
+
+from funpay_analytics import cli
+from funpay_analytics.storage import db as db_module
+
+
+def test_cli_init_db_and_import_seller_json_end_to_end(tmp_path, monkeypatch, capsys):
+    db_path = str(tmp_path / "cli_e2e.sqlite3")
+    monkeypatch.setenv("FUNPAY_DB_PATH", db_path)
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(db_module, "DB_PATH", db_path)
+
+    monkeypatch.setattr("sys.argv", ["funpay-analytics", "init-db"])
+    cli.main()
+    assert "База данных успешно инициализирована" in capsys.readouterr().out
+
+    report = {
+        "schema_version": 2,
+        "seller_id": "424242",
+        "username": "CliSeller",
+        "currency": "RUB",
+        "categories": {
+            "Steam": {
+                "reviews": [{"price": 100.0, "rating": 5, "text": "ok", "date": "сегодня"}],
+                "candidate_lots": [],
+            }
+        },
+    }
+    json_file = tmp_path / "seller.json"
+    json_file.write_text(json.dumps(report), encoding="utf-8")
+
+    monkeypatch.setattr("sys.argv", ["funpay-analytics", "import-seller-json", "--file", str(json_file)])
+    cli.main()
+    out = capsys.readouterr().out
+    assert "Успешно импортирован snapshot ID" in out
+
+
+def test_cli_import_own_orders_passes_allow_partial(monkeypatch, capsys):
+    calls: list[tuple[str, bool]] = []
+
+    def fake_import_orders(path: str, allow_partial: bool = False) -> int:
+        calls.append((path, allow_partial))
+        return 7
+
+    with patch("funpay_analytics.normalize.extract_own_orders.import_orders", side_effect=fake_import_orders):
+        monkeypatch.setattr("sys.argv", ["funpay-analytics", "import-own-orders", "--html", "orders.mhtml"])
+        cli.main()
+        assert "Извлечено/обновлено 7 заказов" in capsys.readouterr().out
+
+        monkeypatch.setattr(
+            "sys.argv", ["funpay-analytics", "import-own-orders", "--html", "orders2.mhtml", "--allow-partial"]
+        )
+        cli.main()
+        assert "Извлечено/обновлено 7 заказов" in capsys.readouterr().out
+
+    assert calls == [("orders.mhtml", False), ("orders2.mhtml", True)]
+
+
+def test_cli_import_profile_success(monkeypatch, capsys):
+    with patch(
+        "funpay_analytics.harvest.profile_harvester.import_profile_from_file",
+        return_value=(9001, 14),
+    ) as mock_import:
+        monkeypatch.setattr("sys.argv", ["funpay-analytics", "import-profile", "--html", "profile.html"])
+        cli.main()
+
+    mock_import.assert_called_once_with("profile.html")
+    assert "продавца 9001, обновлено 14 лотов" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("argv", "patch_target", "expected_err"),
+    [
+        (["funpay-analytics", "init-db"], "funpay_analytics.storage.db.init_db", "Ошибка инициализации базы данных"),
+        (
+            ["funpay-analytics", "import-own-orders", "--html", "bad.mhtml"],
+            "funpay_analytics.normalize.extract_own_orders.import_orders",
+            "Ошибка импорта",
+        ),
+        (
+            ["funpay-analytics", "import-seller-json", "--file", "bad.json"],
+            "funpay_analytics.harvest.json_importer.import_seller_json",
+            "Ошибка импорта JSON",
+        ),
+        (
+            ["funpay-analytics", "import-profile", "--html", "bad.html"],
+            "funpay_analytics.harvest.profile_harvester.import_profile_from_file",
+            "Ошибка импорта профиля",
+        ),
+    ],
+)
+def test_cli_subcommands_exit_1_on_error(argv, patch_target, expected_err, monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", argv)
+    with patch(patch_target, side_effect=RuntimeError("boom")):
+        with pytest.raises(SystemExit) as exc_info:
+            cli.main()
+
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err
+    assert expected_err in err
+    assert "boom" in err
+
+
+def test_cli_no_command_prints_help(monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["funpay-analytics"])
+    cli.main()
+    out = capsys.readouterr().out
+    assert "init-db" in out
+    assert "import-own-orders" in out
+    assert "import-seller-json" in out
+    assert "import-profile" in out
