@@ -720,3 +720,4 @@ def test_rollback_preserves_raw_gzip_when_committed_by_peer(tmp_path, monkeypatc
         import_seller_json(str(test_file))
 
     assert snap_path.exists()
+    assert importer_mod._has_db_snapshot_reference("seller_snapshot_v2", sha256, db_opened=True) is True

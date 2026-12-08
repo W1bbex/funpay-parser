@@ -466,3 +466,60 @@ def test_profile_harvester_conflict_owner_raises_error(tmp_path, monkeypatch):
 
         with pytest.raises(ValueError, match="Конфликт владельца: лот 77777 уже принадлежит продавцу 111"):
             import_profile_from_file(str(html_file))
+
+
+def test_profile_harvester_skips_stale_overwrite_and_batches_lots(tmp_path, monkeypatch):
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(tmp_path / "harvester_batch.sqlite3"))
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path / "data"))
+    init_db()
+
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO sellers (id, name, reviews_count, last_seen_at) "
+            "VALUES (333, 'NewerSeller', 42, '2026-12-08T12:00:00+00:00')"
+        )
+        conn.execute("INSERT INTO lots (id, seller_id, category_id, is_active) VALUES (90001, 333, '1', 0)")
+        conn.execute("INSERT INTO lots (id, seller_id, category_id, is_active) VALUES (90002, 333, '1', 1)")
+        conn.commit()
+
+    html_file = tmp_path / "profile_stale.html"
+    html_file.write_text("<html><body><div class='offer-list-title'><a href='/lots/1/'>Games</a></div></body></html>", encoding="utf-8")
+
+    # 550 offers to exercise chunked owner lookup (>500) + stale snapshot protection
+    offers = [
+        SimpleNamespace(
+            id=str(90001 + i),
+            title=f"Lot {i}",
+            price=SimpleNamespace(value=100 + i),
+            raw_source=None,
+            auto_delivery=False,
+        )
+        for i in range(550)
+    ]
+    # Omit 90002 from stale profile to ensure active lot is not deactivated
+    offers = [o for o in offers if o.id != "90002"]
+    mock_parsed = SimpleNamespace(
+        user_id=333,
+        username="OldName",
+        status_text="Offline",
+        registration_date_text="OldDate",
+        rating=SimpleNamespace(stars=4.0, reviews_amount=5),
+        offers={"game": {1: offers}},
+    )
+
+    with patch("funpay_analytics.harvest.profile_harvester.ProfilePageParser") as mock_parser_cls:
+        mock_parser_cls.return_value.parse.return_value = mock_parsed
+        sid, count = import_profile_from_file(str(html_file), observed_at="2026-12-01T12:00:00+00:00")
+
+    assert sid == 333
+    assert count == 549
+    with get_db() as conn:
+        seller = conn.execute("SELECT name, reviews_count FROM sellers WHERE id=333").fetchone()
+        assert seller["name"] == "NewerSeller"
+        assert seller["reviews_count"] == 42
+        lot1 = conn.execute("SELECT is_active FROM lots WHERE id=90001").fetchone()
+        lot2 = conn.execute("SELECT is_active FROM lots WHERE id=90002").fetchone()
+        assert lot1["is_active"] == 0
+        assert lot2["is_active"] == 1
+        snap_cnt = conn.execute("SELECT COUNT(*) FROM lot_snapshots WHERE seller_id=333").fetchone()[0]
+        assert snap_cnt == 549

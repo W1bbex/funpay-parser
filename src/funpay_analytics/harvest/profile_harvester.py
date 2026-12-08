@@ -34,6 +34,40 @@ def _extract_data_s(raw_source: Any) -> str | None:
     return None
 
 
+_LOT_LOOKUP_CHUNK_SIZE = 500
+
+
+def _parse_iso_datetime(val: object) -> datetime | None:
+    """Parses an ISO-8601 timestamp into an aware UTC datetime when possible."""
+    if not isinstance(val, str):
+        return None
+    text = val.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _has_db_profile_reference(content_sha256: str, *, db_opened: bool) -> bool:
+    """Checks whether a committed profile snapshot row references the given SHA-256."""
+    try:
+        with get_db() as check_conn:
+            row = check_conn.execute(
+                "SELECT 1 FROM raw_snapshots WHERE source_type = 'profile' AND content_sha256 = ? LIMIT 1",
+                (content_sha256,),
+            ).fetchone()
+            return row is not None
+    except Exception:
+        return db_opened
+
+
 def parse_profile(
     html_content: str,
     profile_data: Any = None,
@@ -57,7 +91,10 @@ def parse_profile(
 
     return profile_data, category_names
 
-def import_profile_from_file(file_path: str) -> tuple[Any, int]:
+def import_profile_from_file(
+    file_path: str,
+    observed_at: datetime | str | None = None,
+) -> tuple[Any, int]:
     with open(file_path, 'rb') as f:
         file_bytes = f.read()
 
@@ -70,127 +107,182 @@ def import_profile_from_file(file_path: str) -> tuple[Any, int]:
     if not seller_id:
         raise ValueError("Не удалось определить ID продавца из HTML")
 
-    raw_snap_path = get_raw_snapshot_path('profile', file_bytes, 'html')
-    content_sha256, compressed_path, raw_created_by_me = save_raw_snapshot_with_status('profile', file_bytes, 'html')
+    if observed_at is None:
+        observed_dt = datetime.now(timezone.utc)
+    elif isinstance(observed_at, datetime):
+        observed_dt = observed_at.replace(tzinfo=timezone.utc) if observed_at.tzinfo is None else observed_at.astimezone(timezone.utc)
+    else:
+        parsed_obs = _parse_iso_datetime(observed_at)
+        if parsed_obs is None:
+            raise ValueError(f"Некорректная дата observed_at: {observed_at!r}")
+        observed_dt = parsed_obs
+    observed_at_utc = observed_dt.isoformat()
 
     profile_data, category_names = parse_profile(html_content, profile_data=profile_data)
 
-    with get_db() as conn:
-        try:
-            cursor = conn.cursor()
-
-            cursor.execute('''
-                INSERT INTO raw_snapshots (source_type, external_id, seller_id, content_sha256, compressed_path, parser_status, parser_version)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(source_type, external_id, content_sha256) DO UPDATE SET
-                parser_status='success', compressed_path=excluded.compressed_path
-            ''', ('profile', str(seller_id), seller_id, content_sha256, compressed_path, 'success', 'v1'))
-
-            cursor.execute('''
-                SELECT id FROM raw_snapshots
-                WHERE source_type=? AND external_id=? AND content_sha256=?
-            ''', ('profile', str(seller_id), content_sha256))
-            row = cursor.fetchone()
-            if not row:
-                raise RuntimeError(f"Не удалось получить ID сохраненного raw_snapshot для {seller_id}")
-            snapshot_id = row[0]
-
-            username = profile_data.username
-            status = profile_data.status_text
-            reg_date_text = profile_data.registration_date_text
-
-            rating = profile_data.rating.stars if (profile_data.rating and profile_data.rating.stars is not None) else None
-            reviews_count = profile_data.rating.reviews_amount if profile_data.rating else 0
-            observed_at_utc = datetime.now(timezone.utc).isoformat()
-
-            cursor.execute('''
-                INSERT INTO sellers (id, name, status, registered_at, rating, reviews_count, last_seen_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                name=excluded.name, status=excluded.status, registered_at=excluded.registered_at,
-                rating=excluded.rating, reviews_count=excluded.reviews_count,
-                last_seen_at=CASE
-                    WHEN sellers.last_seen_at IS NULL OR sellers.last_seen_at < excluded.last_seen_at
-                    THEN excluded.last_seen_at
-                    ELSE sellers.last_seen_at
-                END
-            ''', (seller_id, username, status, reg_date_text, rating, reviews_count, observed_at_utc))
-
-            cursor.execute('UPDATE lots SET is_active=0 WHERE seller_id=?', (seller_id,))
-
-            inserted_lots = 0
-            for _, categories in (profile_data.offers or {}).items():
-                if not categories or not hasattr(categories, "items"):
+    parsed_lots: dict[int, dict[str, Any]] = {}
+    for _, categories in (profile_data.offers or {}).items():
+        if not categories or not hasattr(categories, "items"):
+            continue
+        for cat_id, offers_list in categories.items():
+            if not offers_list:
+                continue
+            native_section_name = category_names.get(cat_id, "Unknown")
+            for offer in offers_list:
+                if offer.id is None:
                     continue
-                for cat_id, offers_list in categories.items():
-                    if not offers_list:
-                        continue
-                    native_section_name = category_names.get(cat_id, "Unknown")
+                try:
+                    lot_id = int(offer.id)
+                except (ValueError, TypeError):
+                    continue
+                visible_price_minor = None
+                if offer.price and offer.price.value is not None:
+                    visible_price_minor = int((Decimal(str(offer.price.value)) * Decimal('100')).to_integral_value())
+                parsed_lots[lot_id] = {
+                    "lot_id": lot_id,
+                    "category_id": str(cat_id),
+                    "native_section_name": native_section_name,
+                    "title_raw": offer.title,
+                    "visible_price_minor": visible_price_minor,
+                    "data_s_decimal": _extract_data_s(offer.raw_source),
+                    "auto_delivery": offer.auto_delivery,
+                }
 
-                    for offer in offers_list:
-                        if offer.id is None:
-                            continue
-                        try:
-                            lot_id = int(offer.id)
-                        except (ValueError, TypeError):
-                            continue
-                        title_raw = offer.title
+    raw_snap_path = get_raw_snapshot_path('profile', file_bytes, 'html')
+    content_sha256, compressed_path, raw_created_by_me = save_raw_snapshot_with_status('profile', file_bytes, 'html')
+    db_opened = False
 
-                        visible_price_minor = None
-                        if offer.price and offer.price.value is not None:
-                            visible_price_minor = int((Decimal(str(offer.price.value)) * Decimal('100')).to_integral_value())
+    try:
+        with get_db() as conn:
+            db_opened = True
+            try:
+                cursor = conn.cursor()
 
-                        data_s_decimal = _extract_data_s(offer.raw_source)
+                cursor.execute('''
+                    INSERT INTO raw_snapshots (source_type, external_id, seller_id, content_sha256, compressed_path, parser_status, parser_version, fetched_at_utc)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(source_type, external_id, content_sha256) DO UPDATE SET
+                    parser_status='success',
+                    compressed_path=excluded.compressed_path,
+                    fetched_at_utc=excluded.fetched_at_utc
+                ''', ('profile', str(seller_id), seller_id, content_sha256, compressed_path, 'success', 'v1', observed_at_utc))
 
-                        cursor.execute("SELECT seller_id FROM lots WHERE id=?", (lot_id,))
-                        existing_lot = cursor.fetchone()
-                        if existing_lot and existing_lot[0] is not None and str(existing_lot[0]) != str(seller_id):
-                            raise ValueError(f"Конфликт владельца: лот {lot_id} уже принадлежит продавцу {existing_lot[0]}")
+                cursor.execute('''
+                    SELECT id FROM raw_snapshots
+                    WHERE source_type=? AND external_id=? AND content_sha256=?
+                ''', ('profile', str(seller_id), content_sha256))
+                row = cursor.fetchone()
+                if not row:
+                    raise RuntimeError(f"Не удалось получить ID сохраненного raw_snapshot для {seller_id}")
+                snapshot_id = row[0]
 
+                username = profile_data.username
+                status = profile_data.status_text
+                reg_date_text = profile_data.registration_date_text
+
+                rating = profile_data.rating.stars if (profile_data.rating and profile_data.rating.stars is not None) else None
+                reviews_count = profile_data.rating.reviews_amount if profile_data.rating else 0
+
+                cursor.execute("SELECT last_seen_at FROM sellers WHERE id=?", (seller_id,))
+                existing_seller = cursor.fetchone()
+                should_update_current_state = True
+                if existing_seller is None:
+                    cursor.execute('''
+                        INSERT INTO sellers (id, name, status, registered_at, rating, reviews_count, last_seen_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ''', (seller_id, username, status, reg_date_text, rating, reviews_count, observed_at_utc))
+                else:
+                    existing_last_seen = existing_seller[0]
+                    if isinstance(existing_last_seen, str) and existing_last_seen.strip():
+                        old_dt = _parse_iso_datetime(existing_last_seen)
+                        if old_dt is not None:
+                            should_update_current_state = observed_dt >= old_dt
+                        else:
+                            should_update_current_state = observed_at_utc >= existing_last_seen.strip()
+
+                    if should_update_current_state:
                         cursor.execute('''
+                            UPDATE sellers SET name=?, status=?, registered_at=?, rating=?, reviews_count=?, last_seen_at=?
+                            WHERE id=?
+                        ''', (username, status, reg_date_text, rating, reviews_count, observed_at_utc, seller_id))
+
+                if should_update_current_state:
+                    cursor.execute('UPDATE lots SET is_active=0 WHERE seller_id=?', (seller_id,))
+
+                if parsed_lots:
+                    lot_ids = list(parsed_lots.keys())
+                    existing_owners: dict[int, object] = {}
+                    for start in range(0, len(lot_ids), _LOT_LOOKUP_CHUNK_SIZE):
+                        chunk = lot_ids[start : start + _LOT_LOOKUP_CHUNK_SIZE]
+                        placeholders = ", ".join("?" for _ in chunk)
+                        cursor.execute(
+                            f"SELECT id, seller_id FROM lots WHERE id IN ({placeholders})",
+                            chunk,
+                        )
+                        for owner_row in cursor.fetchall():
+                            existing_owners[owner_row[0]] = owner_row[1]
+
+                    for lot_id in lot_ids:
+                        existing_owner = existing_owners.get(lot_id)
+                        if existing_owner is not None and str(existing_owner) != str(seller_id):
+                            raise ValueError(
+                                f"Конфликт владельца: лот {lot_id} уже принадлежит продавцу {existing_owner}"
+                            )
+
+                    if should_update_current_state:
+                        cursor.executemany('''
                             INSERT INTO lots (id, seller_id, category_id, is_active)
                             VALUES (?, ?, ?, 1)
-                            ON CONFLICT(id) DO UPDATE SET is_active=1, category_id=excluded.category_id, seller_id=excluded.seller_id
-                        ''', (lot_id, seller_id, str(cat_id)))
+                            ON CONFLICT(id) DO UPDATE SET
+                                is_active=1,
+                                category_id=excluded.category_id,
+                                seller_id=excluded.seller_id
+                        ''', [(lot_id, seller_id, parsed_lots[lot_id]["category_id"]) for lot_id in lot_ids])
+                    else:
+                        cursor.executemany('''
+                            INSERT INTO lots (id, seller_id, category_id, is_active)
+                            VALUES (?, ?, ?, 0)
+                            ON CONFLICT(id) DO UPDATE SET
+                                seller_id=COALESCE(lots.seller_id, excluded.seller_id),
+                                category_id=COALESCE(lots.category_id, excluded.category_id)
+                        ''', [(lot_id, seller_id, parsed_lots[lot_id]["category_id"]) for lot_id in lot_ids])
 
-                        cursor.execute('''
-                            INSERT INTO lot_snapshots (
-                                lot_id, seller_id, native_section_id, native_section_name,
-                                title_raw, visible_price_minor, data_s_decimal, auto_delivery, raw_snapshot_id
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(raw_snapshot_id, lot_id) DO UPDATE SET
-                                native_section_name=excluded.native_section_name,
-                                title_raw=excluded.title_raw,
-                                visible_price_minor=excluded.visible_price_minor,
-                                data_s_decimal=excluded.data_s_decimal,
-                                auto_delivery=excluded.auto_delivery
-                        ''', (
-                            lot_id, seller_id, str(cat_id), native_section_name, title_raw,
-                            visible_price_minor, data_s_decimal, offer.auto_delivery, snapshot_id
-                        ))
-                        inserted_lots += 1
-
-            conn.commit()
-            return seller_id, inserted_lots
-
-        except Exception:
-            conn.rollback()
-            if raw_created_by_me and raw_snap_path.exists():
-                has_ref = False
-                try:
-                    with get_db() as check_conn:
-                        has_ref = (
-                            check_conn.execute(
-                                "SELECT 1 FROM raw_snapshots WHERE source_type = 'profile' AND content_sha256 = ? LIMIT 1",
-                                (content_sha256,),
-                            ).fetchone()
-                            is not None
+                    cursor.executemany('''
+                        INSERT INTO lot_snapshots (
+                            lot_id, seller_id, native_section_id, native_section_name,
+                            title_raw, visible_price_minor, data_s_decimal, auto_delivery, raw_snapshot_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(raw_snapshot_id, lot_id) DO UPDATE SET
+                            native_section_name=excluded.native_section_name,
+                            title_raw=excluded.title_raw,
+                            visible_price_minor=excluded.visible_price_minor,
+                            data_s_decimal=excluded.data_s_decimal,
+                            auto_delivery=excluded.auto_delivery
+                    ''', [
+                        (
+                            lot_id,
+                            seller_id,
+                            parsed_lots[lot_id]["category_id"],
+                            parsed_lots[lot_id]["native_section_name"],
+                            parsed_lots[lot_id]["title_raw"],
+                            parsed_lots[lot_id]["visible_price_minor"],
+                            parsed_lots[lot_id]["data_s_decimal"],
+                            parsed_lots[lot_id]["auto_delivery"],
+                            snapshot_id,
                         )
-                except Exception:
-                    has_ref = False
-                if not has_ref:
-                    try:
-                        raw_snap_path.unlink()
-                    except OSError:
-                        pass
-            raise
+                        for lot_id in lot_ids
+                    ])
+
+                conn.commit()
+                return seller_id, len(parsed_lots)
+
+            except Exception:
+                conn.rollback()
+                raise
+    except Exception:
+        if raw_created_by_me and raw_snap_path.exists() and not _has_db_profile_reference(content_sha256, db_opened=db_opened):
+            try:
+                raw_snap_path.unlink()
+            except OSError:
+                pass
+        raise

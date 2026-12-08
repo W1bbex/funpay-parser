@@ -10,7 +10,7 @@ _to_price_minor = to_price_minor
 _LOT_LOOKUP_CHUNK_SIZE = 500
 
 
-def _has_db_snapshot_reference(source_type: str, content_sha256: str) -> bool:
+def _has_db_snapshot_reference(source_type: str, content_sha256: str, *, db_opened: bool = False) -> bool:
     """Returns True if any committed raw_snapshots row references the given SHA-256."""
     try:
         with get_db() as conn:
@@ -20,7 +20,7 @@ def _has_db_snapshot_reference(source_type: str, content_sha256: str) -> bool:
             ).fetchone()
             return row is not None
     except Exception:
-        return False
+        return db_opened
 
 
 def _parse_iso_datetime(val: object) -> datetime | None:
@@ -221,6 +221,7 @@ def import_seller_json(file_path):
         'seller_snapshot_v2', file_bytes, 'json'
     )
 
+    db_opened = False
     try:
         meta_payload: dict[str, object] = {
             "currency": currency,
@@ -235,6 +236,7 @@ def import_seller_json(file_path):
             meta_payload["max_reviews"] = max_reviews
         metadata = json.dumps(meta_payload)
         with get_db() as conn:
+            db_opened = True
             try:
                 cursor = conn.cursor()
 
@@ -416,7 +418,11 @@ def import_seller_json(file_path):
                 conn.rollback()
                 raise
     except Exception:
-        if raw_created_by_me and raw_snap_path.exists() and not _has_db_snapshot_reference("seller_snapshot_v2", content_sha256):
+        if (
+            raw_created_by_me
+            and raw_snap_path.exists()
+            and not _has_db_snapshot_reference("seller_snapshot_v2", content_sha256, db_opened=db_opened)
+        ):
             try:
                 raw_snap_path.unlink()
             except OSError as unlink_err:
