@@ -5,8 +5,10 @@ from pathlib import Path
 
 if sys.platform == "win32":
     try:
-        sys.stdout.reconfigure(encoding="utf-8")
-        sys.stderr.reconfigure(encoding="utf-8")
+        for _stream in (sys.stdout, sys.stderr):
+            _reconf = getattr(_stream, "reconfigure", None)
+            if callable(_reconf):
+                _reconf(encoding="utf-8")
         import ctypes
         from ctypes import wintypes
         kernel32 = ctypes.windll.kernel32

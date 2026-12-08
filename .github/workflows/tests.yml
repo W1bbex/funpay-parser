@@ -36,7 +36,7 @@ jobs:
 
     - name: Type check with mypy
       run: |
-        mypy src/
+        mypy src/ fetch_ids.py main.py parser.py show_seller.py
 
     - name: Run test suite
       run: |
