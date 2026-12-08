@@ -131,6 +131,38 @@ def mark_proxy(
                     bad_proxies.add(proxy)
 
 
+def _load_failed_pages_sync(failed_file: str) -> list[int]:
+    if not os.path.exists(failed_file):
+        return []
+    with open(failed_file, encoding="utf-8") as f:
+        return [int(line.strip()) for line in f if line.strip().isascii() and line.strip().isdigit()]
+
+
+def _load_queue_sync(queue_path: str) -> dict[str, int]:
+    all_ids: dict[str, int] = {}
+    if not os.path.exists(queue_path):
+        return all_ids
+    with open(queue_path, encoding="utf-8") as f:
+        for line in f:
+            line_str = line.strip()
+            if line_str and not line_str.startswith("#"):
+                parts = line_str.split(":")
+                uid = parts[0].strip()
+                if uid.isascii() and uid.isdigit():
+                    c_raw = parts[1].strip() if len(parts) == 2 else ""
+                    count = int(c_raw) if (c_raw.isascii() and c_raw.isdigit()) else 0
+                    all_ids[uid] = count
+    return all_ids
+
+
+def _remove_file_if_exists_sync(path: str) -> None:
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 async def _fetch_page_attempts(
     page: int,
     pool: list[str],
@@ -138,14 +170,20 @@ async def _fetch_page_attempts(
     bad_proxies: set[str],
     base_dir: str,
     proxy_errors: dict[str, int] | None,
+    require_proxy: bool = False,
 ) -> list[tuple[str, int]]:
     url = f"https://rmthub.com/ru/funpay?category=top_sellers&filter=all_time&page={page}"
 
     for attempt in range(1, 4):
         proxy_url = await asyncio.to_thread(_pick_proxy, pool, good_proxies)
+        if require_proxy and not proxy_url:
+            logger.error(
+                f"Страница {page}: все прокси исчерпаны, прямое подключение отключено (fail-closed)."
+            )
+            return []
 
-        browser = get_browser_for_proxy(proxy_url) if proxy_url else "chrome120"
-        proxies_dict = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+        browser: Any = get_browser_for_proxy(proxy_url) if proxy_url else "chrome120"
+        proxies_dict: Any = {"http": proxy_url, "https": proxy_url} if proxy_url else None
 
         try:
             async with requests.AsyncSession(proxies=proxies_dict, impersonate=browser, timeout=8.0) as session:
@@ -188,14 +226,19 @@ async def _fetch_page_attempts(
 
                     user_ids: list[tuple[str, int]] = []
                     for a in links:
-                        uid = a["href"].split("/")[-1]
+                        href = a.get("href")
+                        if not isinstance(href, str):
+                            continue
+                        uid = href.split("/")[-1]
                         chips = a.find_all("span", class_=re.compile(r"MuiChip-label"))
                         val = 0
                         if chips:
                             val_str = chips[-1].text
-                            val_clean = re.sub(r"\D", "", val_str)
-                            if val_clean:
-                                val = int(val_clean)
+                            m_val = re.search(r"\d[\d\s\xa0]*", val_str)
+                            if m_val:
+                                val_clean = re.sub(r"[\s\xa0]+", "", m_val.group(0))
+                                if val_clean.isascii() and val_clean.isdigit():
+                                    val = int(val_clean)
                         user_ids.append((uid, val))
 
                     logger.info(f"Страница {page} успешно загружена (Найдено {len(user_ids)} чел)")
@@ -264,11 +307,16 @@ async def fetch_page(
     base_dir: str,
     sem: Any = None,
     proxy_errors: dict[str, int] | None = None,
+    require_proxy: bool = False,
 ) -> list[tuple[str, int]]:
     if sem is not None:
         async with sem:
-            return await _fetch_page_attempts(page, pool, good_proxies, bad_proxies, base_dir, proxy_errors)
-    return await _fetch_page_attempts(page, pool, good_proxies, bad_proxies, base_dir, proxy_errors)
+            return await _fetch_page_attempts(
+                page, pool, good_proxies, bad_proxies, base_dir, proxy_errors, require_proxy=require_proxy
+            )
+    return await _fetch_page_attempts(
+        page, pool, good_proxies, bad_proxies, base_dir, proxy_errors, require_proxy=require_proxy
+    )
 
 
 async def worker(
@@ -281,6 +329,7 @@ async def worker(
     failed_pages: list[int],
     proxy_errors: dict[str, int],
     results_by_page: dict[int, list[tuple[str, int]]] | None = None,
+    require_proxy: bool = False,
 ) -> None:
     while True:
         try:
@@ -288,7 +337,12 @@ async def worker(
         except asyncio.QueueEmpty:
             break
 
-        ids = await fetch_page(page, pool, good_proxies, bad_proxies, base_dir, proxy_errors=proxy_errors)
+        if require_proxy:
+            ids = await fetch_page(
+                page, pool, good_proxies, bad_proxies, base_dir, proxy_errors=proxy_errors, require_proxy=True
+            )
+        else:
+            ids = await fetch_page(page, pool, good_proxies, bad_proxies, base_dir, proxy_errors=proxy_errors)
         if ids:
             results.append(ids)
             if results_by_page is not None:
@@ -312,11 +366,8 @@ async def main(
 
     pages_to_load: list[int] = []
 
-    if use_failed_only and os.path.exists(failed_file):
-        with open(failed_file, encoding="utf-8") as f:
-            saved_fails = [
-                int(line.strip()) for line in f if line.strip().isascii() and line.strip().isdigit()
-            ]
+    if use_failed_only:
+        saved_fails = await asyncio.to_thread(_load_failed_pages_sync, failed_file)
         if saved_fails:
             pages_to_load = saved_fails
             logger.info(f"Будут перепаршены только пропущенные страницы: {pages_to_load}")
@@ -337,9 +388,10 @@ async def main(
         logger.info(f"Стягиваем {pages_to_fetch} страниц (Топ-{target_count}) в пуле воркеров...")
 
     all_proxies = await asyncio.to_thread(load_proxies, effective_base_dir)
-    pool, good_proxies, bad_proxies = get_rmthub_proxies(all_proxies, effective_base_dir)
+    pool, good_proxies, bad_proxies = await asyncio.to_thread(get_rmthub_proxies, all_proxies, effective_base_dir)
+    require_proxy = bool(all_proxies and not allow_direct_fallback)
 
-    if all_proxies and not pool and not allow_direct_fallback:
+    if require_proxy and not pool:
         logger.error(
             "Все прокси из proxies.txt заблокированы для RMTHub! "
             "Прямое подключение с локального IP отключено (fail-closed)."
@@ -355,18 +407,7 @@ async def main(
 
     queue_path = os.path.join(effective_base_dir, "queue.txt")
 
-    all_ids: dict[str, int] = {}
-    if not reset_queue and os.path.exists(queue_path):
-        with open(queue_path, encoding="utf-8") as f:
-            for line in f:
-                line_str = line.strip()
-                if line_str and not line_str.startswith("#"):
-                    parts = line_str.split(":")
-                    uid = parts[0].strip()
-                    if uid.isascii() and uid.isdigit():
-                        c_raw = parts[1].strip() if len(parts) == 2 else ""
-                        count = int(c_raw) if (c_raw.isascii() and c_raw.isdigit()) else 0
-                        all_ids[uid] = count
+    all_ids: dict[str, int] = {} if reset_queue else await asyncio.to_thread(_load_queue_sync, queue_path)
 
     queue: asyncio.Queue = asyncio.Queue()
     for page in pages_to_load:
@@ -390,6 +431,7 @@ async def main(
                 failed_pages,
                 proxy_errors,
                 results_by_page=results_by_page,
+                require_proxy=require_proxy,
             )
         )
         for _ in range(num_workers)
@@ -423,17 +465,13 @@ async def main(
 
     if failed_pages:
         logger.warning(f"Неудачные страницы: {len(failed_pages)} шт.")
-        if atomic_write_lines(failed_file, [str(p) for p in failed_pages]):
+        if await asyncio.to_thread(atomic_write_lines, failed_file, [str(p) for p in failed_pages]):
             logger.info(f"Неудачные страницы сохранены в failed_pages.txt ({len(failed_pages)} шт).")
         else:
             logger.error("Не удалось записать failed_pages.txt!")
     else:
         logger.success("Все запрошенные страницы успешно обработаны!")
-        if os.path.exists(failed_file):
-            try:
-                os.remove(failed_file)
-            except OSError:
-                pass
+        await asyncio.to_thread(_remove_file_if_exists_sync, failed_file)
 
     if not results and failed_pages:
         logger.error("Ни одна страница RMTHub не загружена! Существующий queue.txt сохранен без изменений.")
@@ -442,7 +480,7 @@ async def main(
     lines_to_write = [
         f"{uid}:{count}" for uid, count in sorted(all_ids.items(), key=lambda x: x[1], reverse=True)
     ]
-    if atomic_write_lines(queue_path, lines_to_write):
+    if await asyncio.to_thread(atomic_write_lines, queue_path, lines_to_write):
         logger.success(f"Сохранено в queue.txt ({len(all_ids)} продавцов)!")
         return True
     logger.error(f"Не удалось сохранить очередь в {queue_path}!")

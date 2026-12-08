@@ -1100,6 +1100,53 @@ def test_mass_parse_forwards_base_dir_to_load_proxies(tmp_path, monkeypatch):
     assert received_proxies == [["http://10.0.0.2:9090"]]
 
 
+def test_fetch_ids_blocks_direct_fallback_when_proxies_exhausted_mid_run(tmp_path):
+    (tmp_path / "proxies.txt").write_text("10.0.0.1:8080\n", encoding="utf-8")
+    seen_proxies: list[object] = []
+
+    class FakeSession:
+        def __init__(self, proxies=None, **kwargs):
+            seen_proxies.append(proxies)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url):
+            return MagicMock(status_code=403, text="Forbidden")
+
+    with patch("fetch_ids.requests.AsyncSession", FakeSession):
+        with patch("fetch_ids.asyncio.sleep", new=AsyncMock()):
+            ok = asyncio.run(
+                fetch_ids.main(target_count=20, allow_direct_fallback=False, base_dir=str(tmp_path))
+            )
+
+    assert ok is False
+    assert len(seen_proxies) == 1
+    assert seen_proxies[0] == {"http": "http://10.0.0.1:8080", "https": "http://10.0.0.1:8080"}
+
+
+def test_fetch_ids_parses_spaced_chip_count_without_concatenating_extra_digits(tmp_path):
+    html = (
+        '<html><body><a href="/ru/funpay/123456">'
+        '<span class="MuiChip-label">1\xa0250 отзывов за 7 дней</span>'
+        "</a></body></html>"
+    )
+    mock_session = AsyncMock()
+    mock_session.__aenter__.return_value = mock_session
+    mock_session.get.return_value = MagicMock(status_code=200, text=html)
+
+    with patch("fetch_ids.requests.AsyncSession", return_value=mock_session):
+        with patch("fetch_ids.atomic_write_lines", return_value=True):
+            res = asyncio.run(
+                fetch_ids.fetch_page(1, ["http://p1:8080"], set(), set(), str(tmp_path))
+            )
+
+    assert res == [("123456", 1250)]
+
+
 def test_fetch_ids_cli_main_exits_nonzero_on_failure(monkeypatch):
     monkeypatch.setattr(fetch_ids, "main", AsyncMock(return_value=False))
     with pytest.raises(SystemExit) as exc_info:

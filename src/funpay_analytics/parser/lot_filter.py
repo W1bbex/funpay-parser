@@ -91,9 +91,11 @@ def extract_profile_lots(soup: BeautifulSoup, user_id: str) -> list[dict[str, An
                 amount_div = a.find("div", class_="tc-amount")
                 stock = None
                 if amount_div:
-                    amount_str = re.sub(r"[^\d]", "", amount_div.text)
-                    if amount_str:
-                        stock = int(amount_str)
+                    m_amount = re.search(r"\d[\d\s\xa0]*", amount_div.text)
+                    if m_amount:
+                        amount_str = re.sub(r"[\s\xa0]+", "", m_amount.group(0))
+                        if amount_str.isascii() and amount_str.isdigit():
+                            stock = int(amount_str)
 
                 active_lots.append({
                     "id": lot_id,
@@ -131,7 +133,7 @@ def match_and_filter_lots(all_active_lots: list[dict[str, Any]], categories_revi
             matched_cat = max(matches, key=len)
             categories[matched_cat]["candidate_lots"].append(lot)
 
-    for cat_name, data in categories.items():
+    for _cat_name, data in categories.items():
         reviews = data["reviews"]
         lots = data["candidate_lots"]
         filtered_lots = []
