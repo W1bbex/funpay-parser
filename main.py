@@ -1,4 +1,3 @@
-import os
 import sys
 import asyncio
 from pathlib import Path
@@ -85,7 +84,7 @@ def main_menu(base_dir: Path = BASE_DIR) -> None:
             input("\nНажмите Enter для возврата в меню...")
 
 if __name__ == "__main__":
-    if os.name == 'nt':
+    if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     try:
         main_menu()

@@ -488,7 +488,7 @@ async def main(
 
 
 def cli_main() -> None:
-    if os.name == "nt":
+    if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     if not asyncio.run(main()):
         sys.exit(1)

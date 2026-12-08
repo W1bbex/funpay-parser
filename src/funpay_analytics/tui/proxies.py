@@ -15,6 +15,8 @@ from funpay_analytics.tui.console import FP_BLUE, FP_WHITE, async_input, async_p
 
 
 def _open_proxy_file_windows(proxy_file: Path) -> None:
+    if sys.platform != "win32":
+        return
     try:
         os.startfile(str(proxy_file))
     except Exception:
