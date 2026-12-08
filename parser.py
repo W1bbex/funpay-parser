@@ -112,7 +112,8 @@ async def parse_profile(
             kwargs["raise_not_found"] = raise_not_found
     except (TypeError, ValueError):
         pass
-    return await _core_parse_profile(**kwargs)
+    res: dict[str, Any] | None = await _core_parse_profile(**kwargs)
+    return res
 
 
 async def parse_worker(
@@ -146,7 +147,7 @@ async def parse_worker(
         asyncio_mod = getattr(mod, "asyncio", asyncio)
         sleep_fn = getattr(asyncio_mod, "sleep", asyncio.sleep)
 
-    return await _core_parse_worker(
+    await _core_parse_worker(
         worker_id,
         ip_name,
         proxy_url,
@@ -184,7 +185,7 @@ async def mass_parse(
     if proxy_loader is None:
         proxy_loader = getattr(mod, "load_proxies", load_proxies)
 
-    return await _core_mass_parse(
+    res: list[Any] | None = await _core_mass_parse(
         library=library,
         stats=stats,
         base_dir=base_dir,
@@ -193,6 +194,7 @@ async def mass_parse(
         proxy_loader=proxy_loader,
         max_concurrency=max_concurrency,
     )
+    return res
 
 
 async def run_pipeline(
@@ -207,19 +209,21 @@ async def run_pipeline(
     if mass_parser is None:
         mass_parser = getattr(mod, "mass_parse", mass_parse)
 
-    return await _core_run_pipeline(
+    ok: bool = await _core_run_pipeline(
         base_dir=base_dir,
         mass_parser=mass_parser,
         max_concurrency=max_concurrency,
     )
+    return ok
 
 
-async def main_async() -> bool:
+async def main_async(base_dir: str | None = None) -> bool:
     """Entry point for running the market scraping pipeline."""
     mod = sys.modules.get(__name__)
-    cur_base_dir = getattr(mod, "BASE_DIR", BASE_DIR)
+    cur_base_dir = base_dir if base_dir is not None else getattr(mod, "BASE_DIR", BASE_DIR)
     pipeline_fn = getattr(mod, "run_pipeline", run_pipeline)
-    return await pipeline_fn(base_dir=cur_base_dir)
+    ok: bool = await pipeline_fn(base_dir=cur_base_dir)
+    return ok
 
 
 def main() -> None:

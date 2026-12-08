@@ -203,3 +203,26 @@ def test_proxy_manager_calibrates_writes_good_proxies_and_handles_write_error(tm
     monkeypatch.setattr(tui_proxies, "ping_and_rank", AsyncMock(side_effect=KeyboardInterrupt()))
     with pytest.raises(KeyboardInterrupt):
         asyncio.run(tui_proxies.run_proxy_manager(tmp_path))
+
+
+def test_run_full_pipeline_forwards_base_dir_to_collect_and_parse(tmp_path, monkeypatch):
+    out_buf = StringIO()
+    monkeypatch.setattr(tui_scraping, "console", Console(file=out_buf, force_terminal=False, width=140))
+    monkeypatch.setattr(tui_scraping, "async_input", AsyncMock(return_value=""))
+    monkeypatch.setattr(tui_scraping, "async_prompt", AsyncMock(return_value="40"))
+    monkeypatch.setattr(tui_scraping, "show_market_analytics", lambda d: None)
+
+    seen_collect_dirs: list[str | None] = []
+    seen_parse_dirs: list[str | None] = []
+
+    async def fake_collect(target_count=None, reset_queue=False, use_failed_only=False, base_dir=None):
+        seen_collect_dirs.append(base_dir)
+        return True
+
+    async def fake_parse(base_dir=None):
+        seen_parse_dirs.append(base_dir)
+        return True
+
+    asyncio.run(tui_scraping.run_full_pipeline(tmp_path, collect_sellers=fake_collect, parse_market=fake_parse))
+    assert seen_collect_dirs == [str(tmp_path)]
+    assert seen_parse_dirs == [str(tmp_path)]

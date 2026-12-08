@@ -14,6 +14,13 @@ from funpay_analytics.scraper.proxy_pool import ping_and_rank
 from funpay_analytics.tui.console import FP_BLUE, FP_WHITE, async_input, async_prompt, console
 
 
+def _open_proxy_file_windows(proxy_file: Path) -> None:
+    try:
+        os.startfile(str(proxy_file))
+    except Exception:
+        subprocess.Popen(["notepad.exe", str(proxy_file)])
+
+
 async def run_proxy_manager(base_dir: Path) -> None:
     proxy_file = base_dir / "proxies.txt"
     if not proxy_file.exists():
@@ -46,10 +53,7 @@ async def run_proxy_manager(base_dir: Path) -> None:
 
     if choice == "2":
         if sys.platform == "win32":
-            try:
-                os.startfile(str(proxy_file))
-            except Exception:
-                subprocess.Popen(["notepad.exe", str(proxy_file)])
+            await asyncio.to_thread(_open_proxy_file_windows, proxy_file)
             console.print(f"[bold {FP_BLUE}]Блокнот открыт! Сохраните файл после добавления прокси.[/bold {FP_BLUE}]")
         else:
             console.print(f"[{FP_WHITE}]Откройте файл: {safe_proxy_file}[/{FP_WHITE}]")

@@ -1,7 +1,9 @@
 import asyncio
+import inspect
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 from curl_cffi import requests
 from rich.markup import escape
@@ -23,6 +25,13 @@ from funpay_analytics.tui.console import FP_BLUE, FP_WHITE, async_confirm, async
 from funpay_analytics.tui.market_report import show_market_analytics
 
 
+def _accepts_base_dir(fn: Callable[..., Any]) -> bool:
+    try:
+        return "base_dir" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _count_queue_sellers_sync(queue_file: Path) -> int:
     if not queue_file.exists():
         return 0
@@ -34,7 +43,7 @@ async def run_full_pipeline(
     base_dir: Path,
     *,
     collect_sellers: Callable[..., Awaitable[bool]],
-    parse_market: Callable[[], Awaitable[bool]],
+    parse_market: Callable[..., Awaitable[bool]],
 ) -> None:
     try:
         console.print(f"\n[bold {FP_BLUE}]═══ ПОЛНЫЙ ЦИКЛ ПАРСИНГА РЫНКА (RMTHub ➔ FunPay ➔ Отчет) ═══[/bold {FP_BLUE}]\n")
@@ -59,7 +68,10 @@ async def run_full_pipeline(
                 use_failed = await async_confirm(f"[{FP_WHITE}]Найден файл failed_pages.txt. Перепарсить только упавшие страницы?[/{FP_WHITE}]", default=True)
 
             if use_failed:
-                fetch_ok = await collect_sellers(use_failed_only=True)
+                collect_kwargs: dict[str, Any] = {"use_failed_only": True}
+                if _accepts_base_dir(collect_sellers):
+                    collect_kwargs["base_dir"] = str(base_dir)
+                fetch_ok = await collect_sellers(**collect_kwargs)
             else:
                 console.print(f"\n[bold {FP_BLUE}]1. Сбор топа продавцов с RMTHub...[/bold {FP_BLUE}]")
                 target = await async_prompt(f"[{FP_WHITE}]Сколько топ-продавцов собрать с RMTHub?[/{FP_WHITE}]", default="100")
@@ -73,7 +85,10 @@ async def run_full_pipeline(
 
                 pages = max(1, (target_count + 19) // 20)
                 console.print(f"[{FP_BLUE}]Стягиваем {pages} страниц с rmthub.com...[/{FP_BLUE}]")
-                fetch_ok = await collect_sellers(target_count=target_count, reset_queue=reset_queue)
+                collect_kwargs = {"target_count": target_count, "reset_queue": reset_queue}
+                if _accepts_base_dir(collect_sellers):
+                    collect_kwargs["base_dir"] = str(base_dir)
+                fetch_ok = await collect_sellers(**collect_kwargs)
 
             if fetch_ok is False:
                 console.print("\n[bold red]❌ Сбор очереди с RMTHub завершился с ошибкой. Массовый парсинг отменен.[/bold red]")
@@ -81,7 +96,7 @@ async def run_full_pipeline(
                 return
 
         console.print(f"\n[bold {FP_BLUE}]2. Запуск массового параллельного парсера FunPay...[/bold {FP_BLUE}]")
-        success = await parse_market()
+        success = await parse_market(base_dir=str(base_dir)) if _accepts_base_dir(parse_market) else await parse_market()
         if success is False:
             console.print(
                 "\n[bold red][!] Внимание: Парсинг завершился с ошибками: часть задач не удалось обработать или сохранить![/bold red]"
@@ -213,7 +228,7 @@ async def run_single_seller_parse(base_dir: Path) -> None:
             target_dir = reports_dir
             out_path = target_dir / f"seller_{user_id}.json"
 
-        target_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(target_dir.mkdir, parents=True, exist_ok=True)
         out_file = str(out_path)
         safe_out_file = escape(out_file)
         if await asyncio.to_thread(atomic_write_json, out_file, res):

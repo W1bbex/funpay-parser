@@ -375,7 +375,7 @@ async def mass_parse(
     effective_cap = _resolve_max_concurrency(max_concurrency)
     effective_base_dir = _resolve_base_dir(base_dir)
     queue_path = os.path.join(effective_base_dir, "queue.txt")
-    if not os.path.exists(queue_path):
+    if not await asyncio.to_thread(os.path.exists, queue_path):
         logger.error("Файл queue.txt не найден! Сначала запустите fetch_ids.py")
         stats["missing_queue"] = True
         return None
@@ -581,7 +581,7 @@ async def run_pipeline(
         cat_counts: dict[str, int] = {}
 
         reports_dir = os.path.join(effective_base_dir, "reports_v2")
-        if not missing_input and os.path.exists(reports_dir):
+        if not missing_input and await asyncio.to_thread(os.path.exists, reports_dir):
             summary, cat_counts = await asyncio.to_thread(_collect_market_summary_sync, reports_dir)
             saved_v2 = await asyncio.to_thread(
                 atomic_write_json, os.path.join(effective_base_dir, "market_report_v2.json"), summary
