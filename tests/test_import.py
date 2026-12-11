@@ -152,3 +152,26 @@ Content-Type: text/html; charset="utf-8"
 
         cursor.execute("SELECT COUNT(*) FROM raw_snapshots")
         assert cursor.fetchone()[0] == 0
+
+    raw_dir = tmp_path / "test_data" / "raw" / "own_orders"
+    assert not (list(raw_dir.glob("*.gz")) if raw_dir.exists() else [])
+
+
+def test_import_orders_skips_raw_archive_when_validation_fails_or_empty(tmp_path):
+    bad_html = b"""<!DOCTYPE html><html><body>
+    <a class="tc-item" href="https://funpay.com/orders/BAD1/">
+        <div class="tc-order">#BAD1</div>
+        <div class="order-desc"><div>No Price</div><div>Cat</div></div>
+    </a></body></html>"""
+    bad_file = tmp_path / "bad_orders.html"
+    bad_file.write_bytes(bad_html)
+
+    with pytest.raises(ValueError, match="ошибок валидации"):
+        import_orders(str(bad_file))
+
+    empty_file = tmp_path / "empty_orders.html"
+    empty_file.write_bytes(b"<!DOCTYPE html><html><body><div>Nothing</div></body></html>")
+    assert import_orders(str(empty_file)) == 0
+
+    raw_dir = tmp_path / "test_data" / "raw" / "own_orders"
+    assert not (list(raw_dir.glob("*.gz")) if raw_dir.exists() else [])
