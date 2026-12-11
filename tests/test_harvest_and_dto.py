@@ -601,3 +601,24 @@ def test_profile_harvester_old_new_old_sequence_uses_collection_time(tmp_path, m
         lot_new = conn.execute("SELECT is_active FROM lots WHERE id=2002").fetchone()
         assert lot_old["is_active"] == 0
         assert lot_new["is_active"] == 1
+
+
+
+def test_rejects_reimport_of_same_profile_with_different_observation_time(tmp_path):
+    init_db()
+    path = tmp_path / "profile.html"
+    path.write_text("<html><body>Profile</body></html>", encoding="utf-8")
+    profile = SimpleNamespace(
+        user_id=444, username="Seller", status_text=None, registration_date_text=None,
+        rating=None, offers={},
+    )
+    with patch("funpay_analytics.harvest.profile_harvester.ProfilePageParser") as parser:
+        parser.return_value.parse.return_value = profile
+        import_profile_from_file(str(path), observed_at="2025-01-02T00:00:00Z")
+        with pytest.raises(ValueError, match="Снимок уже сохранён"):
+            import_profile_from_file(str(path), observed_at="2025-01-01T00:00:00Z")
+
+    with get_db() as conn:
+        seen = conn.execute("SELECT last_seen_at FROM sellers WHERE id=444").fetchone()[0]
+        observed = conn.execute("SELECT fetched_at_utc FROM raw_snapshots WHERE seller_id=444").fetchone()[0]
+    assert observed == seen == "2025-01-02T00:00:00+00:00"

@@ -42,7 +42,7 @@ def main() -> None:
     import_profile_parser.add_argument(
         "--observed-at",
         default=None,
-        help="ISO-8601 время сбора снимка (по умолчанию берется время модификации файла)",
+        help="ISO-8601 время сбора снимка (по умолчанию время изменения файла, при повторном импорте дата фиксирована)",
     )
 
     args = parser.parse_args()

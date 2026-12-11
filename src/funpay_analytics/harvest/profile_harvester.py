@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Any
 from bs4 import BeautifulSoup
 from funpayparsers.parsers import ProfilePageParser
+from funpay_analytics.core.snapshot_time import parse_snapshot_time
 from funpay_analytics.storage.db import get_db
 from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_snapshot_with_status
 
@@ -37,24 +38,6 @@ def _extract_data_s(raw_source: Any) -> str | None:
 
 
 _LOT_LOOKUP_CHUNK_SIZE = 500
-
-
-def _parse_iso_datetime(val: object) -> datetime | None:
-    """Parses an ISO-8601 timestamp into an aware UTC datetime when possible."""
-    if not isinstance(val, str):
-        return None
-    text = val.strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def _has_db_profile_reference(content_sha256: str, *, db_opened: bool) -> bool:
@@ -115,7 +98,7 @@ def import_profile_from_file(
     elif isinstance(observed_at, datetime):
         observed_dt = observed_at.replace(tzinfo=timezone.utc) if observed_at.tzinfo is None else observed_at.astimezone(timezone.utc)
     else:
-        parsed_obs = _parse_iso_datetime(observed_at)
+        parsed_obs = parse_snapshot_time(observed_at)
         if parsed_obs is None:
             raise ValueError(f"Некорректная дата observed_at: {observed_at!r}")
         observed_dt = parsed_obs
@@ -161,16 +144,24 @@ def import_profile_from_file(
             db_opened = True
             try:
                 cursor = conn.cursor()
+                cursor.execute("BEGIN IMMEDIATE")
 
                 cursor.execute('''
-                    SELECT id, fetched_at_utc FROM raw_snapshots
+                    SELECT id, fetched_at_utc, created_at_utc FROM raw_snapshots
                     WHERE source_type=? AND external_id=? AND content_sha256=?
                 ''', ('profile', str(seller_id), content_sha256))
                 existing_snap_row = cursor.fetchone()
                 reimported_existing_snapshot = existing_snap_row is not None
-                if existing_snap_row is not None and observed_at is None and existing_snap_row[1]:
-                    parsed_existing_dt = _parse_iso_datetime(str(existing_snap_row[1]).replace(" ", "T"))
+                if existing_snap_row is not None:
+                    parsed_existing_dt = parse_snapshot_time(existing_snap_row[1])
+                    if parsed_existing_dt is None:
+                        parsed_existing_dt = parse_snapshot_time(existing_snap_row[2])
                     if parsed_existing_dt is not None:
+                        if observed_at is not None and observed_dt != parsed_existing_dt:
+                            raise ValueError(
+                                f"Снимок уже сохранён с датой {parsed_existing_dt.isoformat()}. "
+                                "Для этих же данных дата наблюдения фиксирована."
+                            )
                         observed_dt = parsed_existing_dt
                         observed_at_utc = observed_dt.isoformat()
 
@@ -182,10 +173,7 @@ def import_profile_from_file(
                     ON CONFLICT(source_type, external_id, content_sha256) DO UPDATE SET
                     parser_status='success',
                     compressed_path=excluded.compressed_path,
-                    fetched_at_utc=CASE
-                        WHEN ? THEN excluded.fetched_at_utc
-                        ELSE COALESCE(raw_snapshots.fetched_at_utc, excluded.fetched_at_utc)
-                    END,
+                    fetched_at_utc=excluded.fetched_at_utc,
                     metadata_json=excluded.metadata_json
                 ''', (
                     'profile',
@@ -197,7 +185,6 @@ def import_profile_from_file(
                     'v1',
                     observed_at_utc,
                     snap_metadata,
-                    observed_at is not None,
                 ))
 
                 cursor.execute('''
@@ -227,7 +214,7 @@ def import_profile_from_file(
                 else:
                     existing_last_seen = existing_seller[0]
                     if isinstance(existing_last_seen, str) and existing_last_seen.strip():
-                        old_dt = _parse_iso_datetime(existing_last_seen)
+                        old_dt = parse_snapshot_time(existing_last_seen)
                         if old_dt is not None:
                             should_update_current_state = observed_dt >= old_dt
                         else:
