@@ -721,3 +721,30 @@ def test_rollback_preserves_raw_gzip_when_committed_by_peer(tmp_path, monkeypatc
 
     assert snap_path.exists()
     assert importer_mod._has_db_snapshot_reference("seller_snapshot_v2", sha256, db_opened=True) is True
+
+
+@pytest.mark.parametrize("bad_price", ["10 EUR", "10 €", "15 USD", "$15", "€ 10 RUB"])
+def test_import_seller_json_rejects_mismatched_currency_in_prices(tmp_path, bad_price):
+    payload_review = get_base_contract()
+    payload_review["seller_id"] = "828282"
+    payload_review["categories"]["Telegram"]["reviews"][0]["price"] = bad_price
+    f_rev = tmp_path / "bad_curr_rev.json"
+    f_rev.write_text(json.dumps(payload_review), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="валют|Некорректная цена"):
+        import_seller_json(str(f_rev))
+
+    payload_lot = get_base_contract()
+    payload_lot["seller_id"] = "828283"
+    payload_lot["categories"]["Telegram"]["candidate_lots"][0]["price"] = bad_price
+    payload_lot["categories"]["Genshin"]["candidate_lots"][0]["price"] = bad_price
+    f_lot = tmp_path / "bad_curr_lot.json"
+    f_lot.write_text(json.dumps(payload_lot), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="валют|Некорректная цена"):
+        import_seller_json(str(f_lot))
+
+    raw_dir = tmp_path / "data" / "raw" / "seller_snapshot_v2"
+    assert not (list(raw_dir.glob("*.gz")) if raw_dir.exists() else [])
+    with get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sellers WHERE id IN (828282, 828283)").fetchone()[0] == 0

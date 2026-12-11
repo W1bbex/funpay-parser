@@ -14,11 +14,12 @@ def _has_db_snapshot_reference(source_type: str, content_sha256: str, *, db_open
     """Returns True if any committed raw_snapshots row references the given SHA-256."""
     try:
         with get_db() as conn:
-            row = conn.execute(
+            cursor = conn.cursor()
+            cursor.execute(
                 "SELECT 1 FROM raw_snapshots WHERE source_type = ? AND content_sha256 = ? LIMIT 1",
                 (source_type, content_sha256),
-            ).fetchone()
-            return row is not None
+            )
+            return cursor.fetchone() is not None
     except Exception:
         return db_opened
 
@@ -145,7 +146,7 @@ def import_seller_json(file_path):
                 raise ValueError(f"Некорректный остаток лота stock: {lot}")
 
             lot_id = _parse_positive_int_id(raw_lot_id, "ID лота")
-            price_minor = _to_price_minor(price_val)
+            price_minor = _to_price_minor(price_val, expected_currency=currency)
 
             lot_dict: CandidateLotDict = {
                 "id": lot_id,
@@ -191,7 +192,7 @@ def import_seller_json(file_path):
             if seller_reply is not None and not isinstance(seller_reply, str):
                 raise ValueError(f"Некорректный ответ продавца в отзыве: {review}")
 
-            price_minor = _to_price_minor(price_val)
+            price_minor = _to_price_minor(price_val, expected_currency=currency)
 
             parsed_reviews.append({
                 "rating": rating,

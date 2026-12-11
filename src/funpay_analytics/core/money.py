@@ -6,7 +6,29 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 
-_CURRENCY_TOKEN_PATTERN = r"(?:[₽$€¥£₴₸]|(?:RUB|RUR|USD|EUR|UAH|KZT|BYN|GBP|руб\.?|р\.?))"
+_CURRENCY_TOKEN_PATTERN = r"(?:[₽$€¥£₴₸]|(?:RUB|RUR|USD|EUR|UAH|KZT|BYN|GBP|JPY|руб\.?|р\.?))"
+_CURRENCY_CODE_MAP: dict[str, str] = {
+    "₽": "RUB",
+    "rub": "RUB",
+    "rur": "RUB",
+    "руб": "RUB",
+    "руб.": "RUB",
+    "р": "RUB",
+    "р.": "RUB",
+    "$": "USD",
+    "usd": "USD",
+    "€": "EUR",
+    "eur": "EUR",
+    "£": "GBP",
+    "gbp": "GBP",
+    "¥": "JPY",
+    "jpy": "JPY",
+    "₴": "UAH",
+    "uah": "UAH",
+    "₸": "KZT",
+    "kzt": "KZT",
+    "byn": "BYN",
+}
 _UNIT_DENOM_RE = re.compile(r"^(?:\d+\s*)?[a-zA-Zа-яА-ЯёЁ]+\.?$")
 _STRICT_NUMBER_PATTERN = (
     r"(?:"
@@ -20,9 +42,15 @@ _STRICT_NUMBER_PATTERN = (
     r")"
 )
 _STRICT_PRICE_RE = re.compile(
-    rf"^(?:{_CURRENCY_TOKEN_PATTERN}\s*)?(?P<num>{_STRICT_NUMBER_PATTERN})(?:\s*{_CURRENCY_TOKEN_PATTERN})?$",
+    rf"^(?:(?P<cur_pre>{_CURRENCY_TOKEN_PATTERN})\s*)?(?P<num>{_STRICT_NUMBER_PATTERN})(?:\s*(?P<cur_post>{_CURRENCY_TOKEN_PATTERN}))?$",
     re.IGNORECASE,
 )
+
+
+def _normalize_currency_token(token: str | None) -> str | None:
+    if not token:
+        return None
+    return _CURRENCY_CODE_MAP.get(token.strip().lower())
 
 
 def _normalize_numeric_token(num: str) -> str:
@@ -45,30 +73,41 @@ def _normalize_numeric_token(num: str) -> str:
     return num
 
 
-def _clean_price_string(val: str) -> str:
+def _parse_price_token_and_currency(val: str) -> tuple[str, str | None]:
     """Parses currency strings via strict numeric + currency + unit-denominator grammar."""
     raw = re.sub(r"\s+", " ", str(val).replace("\xa0", " ")).strip()
     if not raw:
-        return ""
+        return "", None
 
     # Allow only a single per-unit denominator tail containing unit letters (e.g., "10 руб. / 1 шт.")
     if "/" in raw:
         left, right = raw.split("/", 1)
         right_clean = right.strip()
         if not right_clean or not _UNIT_DENOM_RE.fullmatch(right_clean):
-            return ""
+            return "", None
         raw = left.strip()
         if not raw:
-            return ""
+            return "", None
 
     match = _STRICT_PRICE_RE.fullmatch(raw)
     if match is None:
-        return ""
+        return "", None
 
-    return _normalize_numeric_token(match.group("num"))
+    cur_pre = _normalize_currency_token(match.group("cur_pre"))
+    cur_post = _normalize_currency_token(match.group("cur_post"))
+    if cur_pre and cur_post and cur_pre != cur_post:
+        return "", None
+
+    return _normalize_numeric_token(match.group("num")), (cur_pre or cur_post)
 
 
-def to_price_minor(price_val: Any) -> int:
+def _clean_price_string(val: str) -> str:
+    """Returns normalized numeric token extracted from a formatted currency string."""
+    cleaned, _ = _parse_price_token_and_currency(val)
+    return cleaned
+
+
+def to_price_minor(price_val: Any, expected_currency: str | None = None) -> int:
     """Safely converts price value (number or formatted currency string) into minor units (kopecks/cents)."""
     if price_val is None:
         raise ValueError("Цена не может быть None")
@@ -83,9 +122,18 @@ def to_price_minor(price_val: Any) -> int:
             raise ValueError(f"Некорректное числовое значение цены: {price_val}")
         return int((val * Decimal("100")).to_integral_value())
 
-    cleaned = _clean_price_string(str(price_val))
+    cleaned, detected_currency = _parse_price_token_and_currency(str(price_val))
     if not cleaned:
         raise ValueError(f"Некорректная цена: {price_val}")
+
+    if expected_currency is not None:
+        expected_code = expected_currency.strip().upper()
+        if expected_code == "RUR":
+            expected_code = "RUB"
+        if detected_currency is not None and detected_currency != expected_code:
+            raise ValueError(
+                f"Несовместимая валюта цены {detected_currency} (ожидается {expected_code}): {price_val}"
+            )
 
     match = re.fullmatch(r"\d+(?:\.\d+)?", cleaned)
     if not match:
