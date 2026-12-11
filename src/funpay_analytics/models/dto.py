@@ -5,6 +5,8 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any
 
+from funpay_analytics.core.snapshot_time import snapshot_time_key
+
 if sys.version_info >= (3, 11):
     from typing import TypedDict
 else:
@@ -172,12 +174,11 @@ class SellerSummary:
         total_reviews = int(seller_row[3]) if seller_row[3] is not None else 0
 
         # Aggregate reviews from the latest complete snapshot (falling back to partial/limited only if no complete exists)
+        conn.create_function("snapshot_time_key", 1, snapshot_time_key, deterministic=True)
         snapshot_order_expr = """COALESCE(
-            strftime('%Y-%m-%d %H:%M:%f', CASE WHEN json_valid(rs.metadata_json) THEN json_extract(rs.metadata_json, '$.collected_at') END),
-            strftime('%Y-%m-%d %H:%M:%f', rs.fetched_at_utc),
-            rs.fetched_at_utc,
-            strftime('%Y-%m-%d %H:%M:%f', rs.created_at_utc),
-            rs.created_at_utc
+            snapshot_time_key(CASE WHEN json_valid(rs.metadata_json) THEN json_extract(rs.metadata_json, '$.collected_at') END),
+            snapshot_time_key(rs.fetched_at_utc),
+            snapshot_time_key(rs.created_at_utc)
         )"""
         completeness_rank_expr = """CASE
             WHEN rs.parser_status = 'success' THEN 2

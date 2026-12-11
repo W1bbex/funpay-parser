@@ -72,3 +72,24 @@ def test_empty_latest_profile_replaces_historical_profile_lots():
         summary = SellerSummary.from_db(conn, 777)
     assert summary is not None
     assert summary.categories == []
+
+
+
+def test_snapshot_order_preserves_microseconds_across_offsets(tmp_path):
+    init_db()
+    for name, price, stamp in [
+        ("Newest", 200, "2025-01-01T03:00:00.123400+03:00"),
+        ("Older", 100, "2025-01-01T00:00:00.123100Z"),
+    ]:
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps({
+            "seller_id": 777, "username": name, "currency": "RUB", "collected_at": stamp,
+            "categories": {"Steam": {"reviews": [{"price": price, "rating": 5, "text": name, "date": "today"}]}},
+        }), encoding="utf-8")
+        import_seller_json(path)
+
+    with get_db() as conn:
+        summary = SellerSummary.from_db(conn, 777)
+    assert summary is not None
+    assert summary.username == "Newest"
+    assert summary.categories[0].total_rub == 200
