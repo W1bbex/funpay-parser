@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from funpay_analytics.core.money import sum_review_prices_minor
+from funpay_analytics.core.seller_report import report_completeness
 from funpay_analytics.core.snapshot_time import snapshot_time_key
 
 if sys.version_info >= (3, 11):
@@ -129,17 +130,8 @@ class SellerSummary:
             except (TypeError, ValueError):
                 rating = None
 
-        is_partial = bool(data.get("pagination_truncated") or data.get("status") == "partial")
-        is_limited = bool(data.get("truncated_by_limit"))
-        if is_partial:
-            completeness_status = "partial"
-            is_complete = False
-        elif is_limited:
-            completeness_status = "limited"
-            is_complete = False
-        else:
-            completeness_status = "complete"
-            is_complete = True
+        completeness_status = report_completeness(data)
+        is_complete = completeness_status == "complete"
 
         categories.sort(key=lambda c: c.total_rub, reverse=True)
         return cls(

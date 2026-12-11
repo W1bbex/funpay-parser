@@ -156,13 +156,17 @@ def main() -> int:
     total_reviews = summary.total_reviews
     categories = summary.categories
     sales_categories = sum(cat.review_count > 0 for cat in categories)
+    review_label = {
+        "partial": "Отзывов (неполный сбор)",
+        "limited": "Отзывов (выборка по лимиту)",
+    }.get(summary.completeness_status, "Всего отзывов")
 
     console.print(f"\n[bold {FP_BLUE}]✅ Данные загружены за {elapsed:.3f} сек![/bold {FP_BLUE}]")
 
     rating_str = f" ★ {summary.rating:.2f}" if summary.rating is not None else ""
     console.print(Panel(
         f"[{FP_BLUE}]Никнейм:[/{FP_BLUE}] [bold {FP_WHITE}]{safe_username}[/bold {FP_WHITE}] [{FP_BLUE}](ID: {summary.seller_id}){rating_str}[/{FP_BLUE}]\n"
-        f"[{FP_BLUE}]Всего отзывов:[/{FP_BLUE}] [bold {FP_BLUE}]{total_reviews:,}[/bold {FP_BLUE}]\n"
+        f"[{FP_BLUE}]{review_label}:[/{FP_BLUE}] [bold {FP_BLUE}]{total_reviews:,}[/bold {FP_BLUE}]\n"
         f"[{FP_BLUE}]Категорий с продажами:[/{FP_BLUE}] [bold {FP_BLUE}]{sales_categories}[/bold {FP_BLUE}]\n"
         f"[{FP_BLUE}]Источник данных:[/{FP_BLUE}] [bold {'#28A745' if summary.source == 'sqlite' else FP_BLUE}]{'SQLite (analytics.sqlite3)' if summary.source == 'sqlite' else safe_report_name}[/]",
         title=f"[bold {FP_WHITE}]👤 Профиль: {safe_username}[/bold {FP_WHITE}]",

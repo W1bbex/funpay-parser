@@ -226,3 +226,20 @@ def test_run_full_pipeline_forwards_base_dir_to_collect_and_parse(tmp_path, monk
     asyncio.run(tui_scraping.run_full_pipeline(tmp_path, collect_sellers=fake_collect, parse_market=fake_parse))
     assert seen_collect_dirs == [str(tmp_path)]
     assert seen_parse_dirs == [str(tmp_path)]
+
+
+
+def test_market_report_keeps_limited_turnover_out_of_complete_totals(tmp_path, monkeypatch):
+    (tmp_path / "market_report_v2.json").write_text(json.dumps([
+        {"seller_id": 1, "total_reviews": 1, "categories": {"Keys": {"reviews": [{"price": 100}]}}},
+        {"seller_id": 2, "truncated_by_limit": True, "total_reviews": 1,
+         "categories": {"Sample": {"reviews": [{"price": 900}]}}},
+    ]), encoding="utf-8")
+    out = StringIO()
+    monkeypatch.setattr(market_report, "console", Console(file=out, width=140, color_system=None))
+    monkeypatch.setattr("builtins.input", lambda *_: "")
+    market_report.show_market_analytics(tmp_path)
+    rendered = out.getvalue()
+    assert "Оцененный суммарный оборот: 100.00 RUB" in rendered
+    assert "Неполные выборки: 1 продавцов · 1 отзывов · 900.00 RUB" in rendered
+    assert "Sample" not in rendered

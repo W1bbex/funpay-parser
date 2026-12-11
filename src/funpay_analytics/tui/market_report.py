@@ -51,57 +51,23 @@ def show_market_analytics(base_dir: Path) -> None:
     if len(legacy_rows) + len(sellers) < sum(isinstance(row, dict) for row in data):
         console.print("В сводке пропущены дубли продавцов.")
 
-    data = [*sellers.values(), *legacy_rows]
-    total_sellers = len(data)
-    total_reviews = sum((x.get("total_reviews") or 0) for x in data if isinstance(x, dict))
+    complete: list[dict[str, Any]] = []
+    partial: list[dict[str, Any]] = []
+    for row in [*sellers.values(), *legacy_rows]:
+        (complete if report_completeness(row) == "complete" else partial).append(row)
 
-    categories = {}
-    total_earned = 0.0
-    for s in data:
-        if not isinstance(s, dict):
-            continue
-        s_earned = s.get("total_earned")
-        calc_s_earned = 0.0
-        has_review_data = False
-        for cat, c_data in (s.get("categories") or {}).items():
-            if not isinstance(c_data, dict):
-                continue
-            if cat not in categories:
-                categories[cat] = {"count": 0, "earned": 0.0}
-
-            # v1 schema: {"count": ..., "earned": ...}
-            if "count" in c_data or "earned" in c_data:
-                cnt = c_data.get("count") or 0
-                ernd = parse_price(c_data.get("earned", 0.0))
-            # v2 schema: {"reviews": [...], "candidate_lots": [...]}
-            elif "reviews" in c_data:
-                revs = c_data.get("reviews") or []
-                has_review_data = True
-                cnt = len(revs)
-                ernd = sum_review_prices_minor(revs) / 100
-            else:
-                cnt = 0
-                ernd = 0.0
-
-            categories[cat]["count"] += cnt
-            categories[cat]["earned"] += ernd
-            calc_s_earned += ernd
-
-        if s_earned is not None and not has_review_data:
-            total_earned += parse_price(s_earned)
-        else:
-            total_earned += calc_s_earned
-
+    reviews, turnover, categories = _aggregate_rows(complete)
+    partial_reviews, partial_turnover, _ = _aggregate_rows(partial)
     console.print(Panel(
-        f"[{FP_BLUE}]Всего продавцов в базе:[/{FP_BLUE}] [bold {FP_WHITE}]{total_sellers}[/bold {FP_WHITE}]\n"
-        f"[{FP_BLUE}]Собрано и обработано отзывов:[/{FP_BLUE}] [bold {FP_WHITE}]{total_reviews:,}[/bold {FP_WHITE}]\n"
-        f"[{FP_BLUE}]Оцененный суммарный оборот:[/{FP_BLUE}] [bold {FP_BLUE}]{total_earned:,.2f} RUB[/bold {FP_BLUE}]",
+        f"Полные выборки: {len(complete)} продавцов · {reviews:,} отзывов\n"
+        f"Оцененный суммарный оборот: {turnover:,.2f} RUB\n"
+        f"Неполные выборки: {len(partial)} продавцов · {partial_reviews:,} отзывов · {partial_turnover:,.2f} RUB",
         title=f"[bold {FP_WHITE}]📊 Глобальная сводка маркетплейса[/bold {FP_WHITE}]",
         border_style=FP_BLUE
     ))
 
     table = Table(
-        title=f"[bold {FP_WHITE}]🏆 Топ-12 категорий (оценка по отзывам)[/bold {FP_WHITE}]",
+        title=f"[bold {FP_WHITE}]🏆 Топ-12 категорий по полным выборкам[/bold {FP_WHITE}]",
         border_style=FP_BLUE,
         header_style=f"bold {FP_BLUE}"
     )
@@ -116,3 +82,36 @@ def show_market_analytics(base_dir: Path) -> None:
 
     console.print(table)
     input("\nНажмите Enter для возврата в меню...")
+
+
+
+def _aggregate_rows(rows: list[dict[str, Any]]) -> tuple[int, float, dict[str, dict[str, Any]]]:
+    categories: dict[str, dict[str, Any]] = {}
+    total_reviews = 0
+    total_earned = 0.0
+    for row in rows:
+        total_reviews += row.get("total_reviews") or 0
+        calculated = 0.0
+        has_review_data = False
+        for name, category in (row.get("categories") or {}).items():
+            if not isinstance(category, dict):
+                continue
+            if "count" in category or "earned" in category:
+                count = category.get("count") or 0
+                earned = parse_price(category.get("earned", 0.0))
+            elif "reviews" in category:
+                reviews = category.get("reviews")
+                reviews = reviews if isinstance(reviews, list) else []
+                has_review_data = True
+                count = len(reviews)
+                earned = sum_review_prices_minor(reviews) / 100
+            else:
+                continue
+            stats = categories.setdefault(name, {"count": 0, "earned": 0.0})
+            stats["count"] += count
+            stats["earned"] += earned
+            calculated += earned
+
+        stored_total = row.get("total_earned")
+        total_earned += calculated if has_review_data or stored_total is None else parse_price(stored_total)
+    return total_reviews, total_earned, categories

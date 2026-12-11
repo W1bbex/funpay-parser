@@ -352,6 +352,8 @@ def _collect_market_summary_sync(reports_dir: str) -> tuple[list[dict[str, Any]]
             logger.warning(f"Пропущен отчёт {path.name}: {exc}")
             continue
         summary.append(res)
+        if report_completeness(res) != "complete":
+            continue
         for cat, data in res["categories"].items():
             reviews = data.get("reviews") if isinstance(data, dict) else None
             if isinstance(reviews, list):

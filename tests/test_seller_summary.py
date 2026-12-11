@@ -301,3 +301,22 @@ def test_seller_summary_from_dict_preserves_rating():
     }
     summary = SellerSummary.from_dict(data)
     assert summary.rating == 4.85
+
+
+
+def test_seller_card_marks_limited_json_and_sqlite(tmp_path, monkeypatch):
+    from funpay_analytics.harvest.json_importer import import_seller_json
+
+    init_db()
+    report = tmp_path / "limited.json"
+    report.write_text(json.dumps({
+        "seller_id": 777, "username": "Sample", "currency": "RUB",
+        "truncated_by_limit": True, "categories": {},
+    }), encoding="utf-8")
+    import_seller_json(report)
+    for argument in (str(report), "777"):
+        out = StringIO()
+        monkeypatch.setattr(show_seller, "console", Console(file=out, width=120, color_system=None))
+        monkeypatch.setattr("sys.argv", ["show_seller.py", argument])
+        assert show_seller.main() == 0
+        assert "Отзывов (выборка по лимиту)" in out.getvalue()
