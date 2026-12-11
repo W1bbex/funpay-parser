@@ -126,3 +126,34 @@ def test_init_db_fails_explicitly_when_migrations_missing(tmp_path, monkeypatch)
 
     with pytest.raises(RuntimeError, match="No SQL migration files found"):
         db_mod.init_db()
+
+
+
+def test_migration_preserves_historical_prices_without_raw_snapshot(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from funpay_analytics.storage import db
+
+    full_migrations = Path(db.MIGRATIONS_DIR)
+    old_migrations = tmp_path / "old-migrations"
+    old_migrations.mkdir()
+    for migration in full_migrations.glob("00[12]_*.sql"):
+        (old_migrations / migration.name).write_bytes(migration.read_bytes())
+
+    with monkeypatch.context() as staging:
+        staging.setattr(db, "MIGRATIONS_DIR", str(old_migrations))
+        db.init_db()
+
+    with db.get_db() as conn:
+        conn.execute("INSERT INTO sellers (id, name) VALUES (10, 'Seller')")
+        conn.execute("INSERT INTO lots (id, seller_id) VALUES (20, 10)")
+        conn.executemany(
+            "INSERT INTO lot_snapshots (lot_id, seller_id, visible_price_minor) VALUES (20, 10, ?)",
+            [(10000,), (20000,)],
+        )
+        conn.commit()
+
+    db.init_db()
+    with db.get_db() as conn:
+        prices = conn.execute("SELECT visible_price_minor FROM lot_snapshots ORDER BY id").fetchall()
+    assert [r[0] for r in prices] == [10000, 20000]

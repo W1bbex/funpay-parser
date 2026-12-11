@@ -31,7 +31,7 @@ FROM (
     SELECT *, ROW_NUMBER() OVER(PARTITION BY raw_snapshot_id, lot_id ORDER BY id DESC) as rn
     FROM lot_snapshots
 ) sub
-WHERE rn = 1;
+WHERE rn = 1 OR raw_snapshot_id IS NULL OR lot_id IS NULL;
 
 DROP TABLE lot_snapshots;
 ALTER TABLE lot_snapshots_new RENAME TO lot_snapshots;
