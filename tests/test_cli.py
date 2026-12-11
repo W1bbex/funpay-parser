@@ -44,11 +44,13 @@ def test_cli_init_db_and_import_seller_json_end_to_end(tmp_path, monkeypatch, ca
 def test_cli_import_own_orders_passes_allow_partial(monkeypatch, capsys):
     calls: list[tuple[str, bool]] = []
 
-    def fake_import_orders(path: str, allow_partial: bool = False) -> int:
-        calls.append((path, allow_partial))
-        return 7
+    from funpay_analytics.normalize.extract_own_orders import OrderImportResult
 
-    with patch("funpay_analytics.normalize.extract_own_orders.import_orders", side_effect=fake_import_orders):
+    def fake_import_orders(path: str, allow_partial: bool = False) -> OrderImportResult:
+        calls.append((path, allow_partial))
+        return OrderImportResult(7)
+
+    with patch("funpay_analytics.normalize.extract_own_orders.import_orders_with_details", side_effect=fake_import_orders):
         monkeypatch.setattr("sys.argv", ["funpay-analytics", "import-own-orders", "--html", "orders.mhtml"])
         cli.main()
         assert "Извлечено/обновлено 7 заказов" in capsys.readouterr().out
@@ -95,7 +97,7 @@ def test_cli_import_profile_forwards_observed_at(monkeypatch, capsys):
         (["funpay-analytics", "init-db"], "funpay_analytics.storage.db.init_db", "Ошибка инициализации базы данных"),
         (
             ["funpay-analytics", "import-own-orders", "--html", "bad.mhtml"],
-            "funpay_analytics.normalize.extract_own_orders.import_orders",
+            "funpay_analytics.normalize.extract_own_orders.import_orders_with_details",
             "Ошибка импорта",
         ),
         (
@@ -130,3 +132,24 @@ def test_cli_no_command_prints_help(monkeypatch, capsys):
     assert "import-own-orders" in out
     assert "import-seller-json" in out
     assert "import-profile" in out
+
+
+
+def test_cli_distinguishes_all_rejected_orders_from_empty_file(tmp_path, monkeypatch, capsys):
+    import pytest
+
+    capture = tmp_path / "orders.html"
+    capture.write_text('<a class="tc-item"><div class="tc-order">#BAD</div></a>', encoding="utf-8")
+    monkeypatch.setattr(
+        "sys.argv", ["funpay-analytics", "import-own-orders", "--html", str(capture), "--allow-partial"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    rejected = capsys.readouterr().out
+    assert "Отклонено строк: 1" in rejected
+    assert "#BAD" in rejected
+
+    capture.write_text("<html></html>", encoding="utf-8")
+    cli.main()
+    assert "В файле нет заказов." in capsys.readouterr().out

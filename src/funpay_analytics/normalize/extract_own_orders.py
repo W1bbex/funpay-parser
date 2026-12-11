@@ -1,5 +1,7 @@
 import email
 import email.policy
+import json
+from dataclasses import dataclass
 import os
 import re
 from bs4 import BeautifulSoup
@@ -190,8 +192,31 @@ def _has_db_own_orders_reference(content_sha256: str, *, db_opened: bool) -> boo
         return db_opened
 
 
-def import_orders(file_path, allow_partial=False):
-    """Единая транзакция импорта. Возвращает количество добавленных записей."""
+@dataclass(frozen=True)
+class OrderImportResult:
+    accepted: int
+    errors: tuple[str, ...] = ()
+
+    def message(self) -> str:
+        if not self.errors:
+            if self.accepted == 0:
+                return "В файле нет заказов."
+            return f"Извлечено/обновлено {self.accepted} заказов."
+        details = "\n".join(self.errors[:10])
+        if len(self.errors) > 10:
+            details += "\n..."
+        return (
+            f"Извлечено/обновлено {self.accepted} заказов. "
+            f"Отклонено строк: {len(self.errors)}.\n{details}"
+        )
+
+
+def import_orders(file_path, allow_partial=False) -> int:
+    return import_orders_with_details(file_path, allow_partial=allow_partial).accepted
+
+
+def import_orders_with_details(file_path, allow_partial=False) -> OrderImportResult:
+    """Импортирует валидные заказы и возвращает причины отклонения строк."""
     soup, file_bytes, ext = _extract_mhtml_html(file_path)
     orders = extract_orders(soup)
     valid_orders, errors = validate_orders(orders)
@@ -200,7 +225,10 @@ def import_orders(file_path, allow_partial=False):
         raise ValueError(f"Найдено {len(errors)} ошибок валидации:\n" + "\n".join(errors[:10]) + ("\n..." if len(errors) > 10 else ""))
 
     if not valid_orders:
-        return 0
+        return OrderImportResult(0, tuple(errors))
+
+    parser_status = 'partial' if errors else 'success'
+    metadata = json.dumps({'accepted': len(valid_orders), 'rejected': len(errors)})
 
     raw_snap_path = get_raw_snapshot_path('own_orders', file_bytes, ext)
     content_sha256, compressed_path, raw_created_by_me = save_raw_snapshot_with_status('own_orders', file_bytes, ext)
@@ -213,11 +241,14 @@ def import_orders(file_path, allow_partial=False):
                 cursor = conn.cursor()
                 # 1. Запись в Raw Layer
                 cursor.execute('''
-                    INSERT INTO raw_snapshots (source_type, external_id, content_sha256, compressed_path, parser_status, parser_version)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO raw_snapshots (
+                        source_type, external_id, content_sha256, compressed_path, parser_status, parser_version, metadata_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(source_type, external_id, content_sha256) DO UPDATE SET
-                    parser_status='success', compressed_path=excluded.compressed_path
-                ''', ('own_orders', 'file', content_sha256, compressed_path, 'success', 'v1'))
+                    parser_status=excluded.parser_status, compressed_path=excluded.compressed_path,
+                    metadata_json=excluded.metadata_json
+                ''', ('own_orders', 'file', content_sha256, compressed_path, parser_status, 'v1', metadata))
 
                 cursor.execute('''
                     SELECT id FROM raw_snapshots
@@ -253,7 +284,7 @@ def import_orders(file_path, allow_partial=False):
                     inserted += 1
 
                 conn.commit()
-                return inserted
+                return OrderImportResult(inserted, tuple(errors))
 
             except Exception:
                 conn.rollback()
@@ -280,8 +311,10 @@ def main():
         sys.exit(1)
 
     try:
-        inserted = import_orders(args.path, allow_partial=args.allow_partial)
-        print(f"Успешно импортировано {inserted} заказов.")
+        result = import_orders_with_details(args.path, allow_partial=args.allow_partial)
+        print(result.message())
+        if result.errors and result.accepted == 0:
+            sys.exit(1)
     except Exception as e:
         print(f"Критическая ошибка импорта: {e}")
         sys.exit(1)

@@ -60,8 +60,10 @@ def main() -> None:
         try:
             import funpay_analytics.normalize.extract_own_orders as extractor
 
-            inserted = extractor.import_orders(args.html, allow_partial=args.allow_partial)
-            print(f"Импорт завершен. Извлечено/обновлено {inserted} заказов.")
+            result = extractor.import_orders_with_details(args.html, allow_partial=args.allow_partial)
+            print(result.message())
+            if result.errors and result.accepted == 0:
+                sys.exit(1)
         except Exception as e:
             print(f"Ошибка импорта: {e}", file=sys.stderr)
             sys.exit(1)

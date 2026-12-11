@@ -148,7 +148,15 @@ def test_orders_validation_rejects_missing_title_and_allows_empty_placeholder(tm
     )
     with pytest.raises(ValueError, match="title_raw"):
         import_orders(str(html_file), allow_partial=False)
-    assert import_orders(str(html_file), allow_partial=True) == 1
+    from funpay_analytics.normalize.extract_own_orders import import_orders_with_details
+    from funpay_analytics.storage.db import get_db
+
+    result = import_orders_with_details(str(html_file), allow_partial=True)
+    assert result.accepted == 1
+    assert len(result.errors) == 1 and "#NOTITLE" in result.errors[0]
+    with get_db() as conn:
+        row = conn.execute("SELECT parser_status, json_extract(metadata_json, '$.rejected') FROM raw_snapshots").fetchone()
+    assert tuple(row) == ("partial", 1)
 
 
 def test_parse_price_formats():
