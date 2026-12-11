@@ -165,7 +165,7 @@ def test_mass_parse_cancels_all_workers_on_unexpected_exception(tmp_path):
 def test_run_pipeline_returns_false_if_market_report_write_fails(tmp_path, monkeypatch):
     reports_dir = tmp_path / "reports_v2"
     reports_dir.mkdir()
-    (reports_dir / "seller_1.json").write_text(json.dumps({"total_reviews": 1, "categories": {}}), encoding="utf-8")
+    (reports_dir / "seller_1.json").write_text(json.dumps({"seller_id": 1, "total_reviews": 1, "categories": {}}), encoding="utf-8")
 
     monkeypatch.setattr(
         "funpay_analytics.engine.runner.atomic_write_json",
@@ -1256,3 +1256,33 @@ def test_show_seller_returns_nonzero_exit_code_on_errors(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     assert proc.returncode == 1
+
+
+
+def test_market_summary_uses_one_canonical_report_per_seller(tmp_path):
+    from funpay_analytics.engine.runner import _collect_market_summary_sync
+
+    data = {"seller_id": 777, "total_reviews": 1, "categories": {"Steam": {"reviews": [{"price": 100}]}}}
+    for name in ("seller_777.json", "backup.json", "seller_778.json"):
+        (tmp_path / name).write_text(json.dumps(data), encoding="utf-8")
+    summary, counts = _collect_market_summary_sync(str(tmp_path))
+    assert summary == [data]
+    assert counts == {"Steam": 1}
+
+
+def test_mass_parse_requeues_completed_seller_with_mismatched_report_id(tmp_path):
+    reports = tmp_path / "reports_v2"
+    reports.mkdir()
+    (reports / "seller_777.json").write_text(json.dumps({"seller_id": 888, "categories": {}}), encoding="utf-8")
+    (tmp_path / "queue.txt").write_text("777:1\n", encoding="utf-8")
+    visited = []
+
+    async def worker(*args):
+        visited.append(args[3].get_nowait())
+
+    asyncio.run(mass_parse(
+        {"777": {"status": "completed"}}, {"unprocessed_count": 0}, str(tmp_path),
+        worker_fn=worker, ranker=AsyncMock(return_value=[{"name": "local", "url": None}]),
+        proxy_loader=lambda: [],
+    ))
+    assert visited == ["777"]

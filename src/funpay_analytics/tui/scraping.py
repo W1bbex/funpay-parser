@@ -20,6 +20,7 @@ from funpay_analytics.core import (
     sanitize_proxy_secrets,
 )
 from funpay_analytics.core.money import sum_review_prices_minor
+from funpay_analytics.core.seller_report import seller_id_key
 from funpay_analytics.scraper.client import FUNPAY_COOKIES, parse_profile
 from funpay_analytics.tui.console import FP_BLUE, FP_WHITE, async_confirm, async_input, async_prompt, console
 from funpay_analytics.tui.market_report import show_market_analytics
@@ -117,7 +118,7 @@ async def run_single_seller_parse(base_dir: Path) -> None:
             default="1804150"
         )
 
-        user_id = extract_user_id(user_input)
+        user_id = seller_id_key(extract_user_id(user_input))
         if not user_id:
             safe_input = escape(user_input.strip())
             console.print(f"\n[bold {FP_WHITE}]❌ '{safe_input}' — это текстовый никнейм, а не ID![/bold {FP_WHITE}]")

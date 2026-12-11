@@ -23,6 +23,7 @@ from funpay_analytics.core import (
     resolve_base_dir,
     sanitize_proxy_secrets,
 )
+from funpay_analytics.core.seller_report import report_completeness, seller_id_key
 from funpay_analytics.scraper.client import (
     FUNPAY_COOKIES,
     ScraperNotFoundError,
@@ -248,28 +249,25 @@ async def background_library_saver(
             logger.warning("Фоновое сохранение library_v2.json не удалось.")
 
 
-def _has_valid_seller_report(reports_dir: str, uid: str) -> bool:
-    """Checks that a seller's canonical JSON report exists and contains a valid JSON object."""
-    report_path = os.path.join(reports_dir, f"seller_{uid}.json")
-    if not os.path.isfile(report_path):
-        return False
+def _read_seller_report(report_path: Path, uid: str) -> dict[str, Any]:
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    expected_id = seller_id_key(uid)
+    if expected_id is None or not isinstance(payload, dict) or seller_id_key(payload.get("seller_id")) != expected_id:
+        raise ValueError(f"В отчёте {report_path.name} ожидался ID продавца {uid}")
+    if not isinstance(payload.get("categories"), dict):
+        raise ValueError(f"В отчёте {report_path.name} отсутствует объект categories")
+    total_reviews = payload.get("total_reviews")
+    if total_reviews is not None and (type(total_reviews) is not int or total_reviews < 0):
+        raise ValueError(f"В отчёте {report_path.name} некорректное число отзывов")
+    return payload
+
+
+def _has_complete_seller_report(reports_dir: str, uid: str) -> bool:
     try:
-        with open(report_path, encoding="utf-8") as f:
-            payload = json.load(f)
-        return isinstance(payload, dict)
-    except Exception:
+        payload = _read_seller_report(Path(reports_dir) / f"seller_{uid}.json", uid)
+    except (OSError, ValueError):
         return False
-
-
-def _is_full_report_payload(payload: Any) -> bool:
-    """Returns True when a report dict represents a complete, non-truncated seller snapshot."""
-    if not isinstance(payload, dict):
-        return False
-    if payload.get("truncated_by_limit"):
-        return False
-    if payload.get("pagination_truncated") or payload.get("status") == "partial":
-        return False
-    return True
+    return report_completeness(payload) == "complete"
 
 
 def _resolve_worker_report_path(
@@ -286,15 +284,10 @@ def _resolve_worker_report_path(
     if not is_partial and not is_limited:
         return canonical_path, True
 
-    existing_full = False
-    if os.path.isfile(canonical_path):
-        try:
-            with open(canonical_path, encoding="utf-8") as f:
-                existing_full = _is_full_report_payload(json.load(f))
-        except Exception:
-            existing_full = False
-    elif library.get(user_id, {}).get("status") == "completed" and not library.get(user_id, {}).get("truncated_by_limit"):
-        existing_full = True
+    existing_full = _has_complete_seller_report(reports_dir, user_id)
+    if not os.path.isfile(canonical_path):
+        entry = library.get(user_id, {})
+        existing_full = entry.get("status") == "completed" and not entry.get("truncated_by_limit")
 
     if existing_full:
         subdir = "samples" if is_limited else "partial"
@@ -311,8 +304,8 @@ def _load_and_dedup_queue_sync(queue_path: str) -> tuple[list[dict[str, Any]], b
             if not line:
                 continue
             parts = line.split(":")
-            uid = parts[0].strip()
-            if not (uid.isascii() and uid.isdigit()):
+            uid = seller_id_key(parts[0].strip())
+            if uid is None:
                 continue
             c_raw = parts[1].strip() if len(parts) > 1 else ""
             count = int(c_raw) if (c_raw.isascii() and c_raw.isdigit()) else 0
@@ -346,18 +339,23 @@ def _collect_market_summary_sync(reports_dir: str) -> tuple[list[dict[str, Any]]
     summary: list[dict[str, Any]] = []
     if not os.path.exists(reports_dir):
         return summary, cat_counts
-    for file in os.listdir(reports_dir):
-        if file.endswith(".json"):
-            try:
-                with open(os.path.join(reports_dir, file), encoding="utf-8") as f:
-                    res = json.load(f)
-                    if isinstance(res, dict):
-                        for cat, data in (res.get("categories") or {}).items():
-                            cat_c = len((data or {}).get("reviews", []))
-                            cat_counts[cat] = cat_counts.get(cat, 0) + cat_c
-                        summary.append(res)
-            except Exception as e:
-                logger.error(f"Ошибка чтения отчета {file}: {e}")
+    for path in sorted(Path(reports_dir).iterdir()):
+        if path.suffix != ".json":
+            continue
+        uid = seller_id_key(path.stem.removeprefix("seller_"))
+        if uid is None or path.name != f"seller_{uid}.json":
+            logger.warning(f"Пропущен неканонический файл отчёта {path.name}")
+            continue
+        try:
+            res = _read_seller_report(path, uid)
+        except (OSError, ValueError) as exc:
+            logger.warning(f"Пропущен отчёт {path.name}: {exc}")
+            continue
+        summary.append(res)
+        for cat, data in res["categories"].items():
+            reviews = data.get("reviews") if isinstance(data, dict) else None
+            if isinstance(reviews, list):
+                cat_counts[cat] = cat_counts.get(cat, 0) + len(reviews)
     summary.sort(key=lambda x: (x.get("total_reviews") or 0), reverse=True)
     return summary, cat_counts
 
@@ -402,10 +400,10 @@ async def mass_parse(
         if status == "completed":
             if entry.get("truncated_by_limit"):
                 return False
-            if _has_valid_seller_report(reports_dir, uid):
+            if _has_complete_seller_report(reports_dir, uid):
                 return True
             logger.warning(
-                f"Продавец {uid} отмечен completed в библиотеке, но файл отчета отсутствует или поврежден. Перепарсим."
+                f"Продавец {uid} отмечен completed в библиотеке, но полный отчёт отсутствует или не прошёл проверку. Перепарсим."
             )
             return False
         return False

@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from typing import Any
 
 from rich.markup import escape
 from rich.panel import Panel
@@ -7,6 +8,7 @@ from rich.table import Table
 
 from funpay_analytics.core import parse_price
 from funpay_analytics.core.money import sum_review_prices_minor
+from funpay_analytics.core.seller_report import report_completeness, seller_id_key
 from funpay_analytics.tui.console import FP_BLUE, FP_WHITE, console
 
 
@@ -29,12 +31,28 @@ def show_market_analytics(base_dir: Path) -> None:
         input("\nНажмите Enter...")
         return
 
-    total_sellers = len(data) if isinstance(data, list) else 0
     if not isinstance(data, list):
         console.print(f"[bold {FP_WHITE}]❌ Некорректный формат отчета (ожидается список продавцов)[/bold {FP_WHITE}]")
         input("\nНажмите Enter...")
         return
 
+    sellers: dict[str, dict[str, Any]] = {}
+    legacy_rows = []
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        uid = seller_id_key(row.get("seller_id"))
+        if uid is None:
+            legacy_rows.append(row)
+        elif uid not in sellers or (
+            report_completeness(sellers[uid]) != "complete" and report_completeness(row) == "complete"
+        ):
+            sellers[uid] = row
+    if len(legacy_rows) + len(sellers) < sum(isinstance(row, dict) for row in data):
+        console.print("В сводке пропущены дубли продавцов.")
+
+    data = [*sellers.values(), *legacy_rows]
+    total_sellers = len(data)
     total_reviews = sum((x.get("total_reviews") or 0) for x in data if isinstance(x, dict))
 
     categories = {}

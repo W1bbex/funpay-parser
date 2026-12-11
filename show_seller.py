@@ -70,6 +70,7 @@ BANNER = f"""[bold {FP_BLUE}]╭────────────────
 
 def main() -> int:
     from utils import extract_user_id
+    from funpay_analytics.core.seller_report import seller_id_key
     from funpay_analytics.models import SellerSummary
     from funpay_analytics.storage.db import get_db
 
@@ -101,7 +102,7 @@ def main() -> int:
             seller_id = extract_user_id(raw_stripped)
             prefer_json = True
         else:
-            seller_id = extract_user_id(raw_stripped)
+            seller_id = seller_id_key(extract_user_id(raw_stripped))
             if not seller_id:
                 console.print(
                     f"[bold red]❌ Некорректный аргумент {escape(raw_arg)}: укажите числовой ID продавца, URL профиля или путь к .json.[/bold red]"
@@ -127,6 +128,10 @@ def main() -> int:
             with open(report_file, encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
+                actual_id = data.get("seller_id")
+                if not prefer_json and actual_id is not None and seller_id_key(actual_id) != seller_id:
+                    console.print(f"[bold red]ID продавца не совпадает с именем файла {escape(report_file.name)}.[/bold red]")
+                    return 1
                 summary = SellerSummary.from_dict(data)
                 if seller_id and seller_id.isascii() and seller_id.isdigit() and not summary.seller_id:
                     summary.seller_id = int(seller_id)
