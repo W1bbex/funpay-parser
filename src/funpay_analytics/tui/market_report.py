@@ -1,4 +1,6 @@
 import json
+import os
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,15 +19,14 @@ def show_market_analytics(base_dir: Path) -> None:
     if not report_file.exists():
         report_file = base_dir / "market_report.json"
     if not report_file.exists():
-        report_file = base_dir / "examples" / "market_report.example.json"
-
-    if not report_file.exists():
         console.print(f"[bold {FP_WHITE}]❌ Файл отчета market_report.json / market_report_v2.json не найден![/bold {FP_WHITE}]")
         input("\nНажмите Enter для возврата в меню...")
         return
 
     try:
-        data = json.loads(report_file.read_text(encoding="utf-8"))
+        with report_file.open(encoding="utf-8") as file:
+            data = json.load(file)
+            saved_at = datetime.fromtimestamp(os.fstat(file.fileno()).st_mtime).strftime("%d.%m.%Y %H:%M:%S")
     except Exception as e:
         console.print(f"[bold {FP_WHITE}]❌ Ошибка чтения отчета {escape(report_file.name)}: {escape(str(e))}[/bold {FP_WHITE}]")
         input("\nНажмите Enter...")
@@ -59,6 +60,7 @@ def show_market_analytics(base_dir: Path) -> None:
     reviews, turnover, categories = _aggregate_rows(complete)
     partial_reviews, partial_turnover, _ = _aggregate_rows(partial)
     console.print(Panel(
+        f"Файл: {report_file.name} · Обновлён: {saved_at}\n"
         f"Полные выборки: {len(complete)} продавцов · {reviews:,} отзывов\n"
         f"Оцененный суммарный оборот: {turnover:,.2f} RUB\n"
         f"Неполные выборки: {len(partial)} продавцов · {partial_reviews:,} отзывов · {partial_turnover:,.2f} RUB",

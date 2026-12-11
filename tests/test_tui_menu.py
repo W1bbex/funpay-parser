@@ -243,3 +243,15 @@ def test_market_report_keeps_limited_turnover_out_of_complete_totals(tmp_path, m
     assert "Оцененный суммарный оборот: 100.00 RUB" in rendered
     assert "Неполные выборки: 1 продавцов · 1 отзывов · 900.00 RUB" in rendered
     assert "Sample" not in rendered
+
+
+def test_market_report_does_not_substitute_the_documentation_example(tmp_path, monkeypatch):
+    examples = tmp_path / "examples"
+    examples.mkdir()
+    (examples / "market_report.example.json").write_text('[{"total_earned": 150.0}]', encoding="utf-8")
+    out = StringIO()
+    monkeypatch.setattr(market_report, "console", Console(file=out, width=140, color_system=None))
+    monkeypatch.setattr("builtins.input", lambda *_: "")
+    market_report.show_market_analytics(tmp_path)
+    assert "не найден" in out.getvalue()
+    assert "150.00" not in out.getvalue()
