@@ -119,6 +119,7 @@ def test_run_full_pipeline_existing_queue_and_error_branches(tmp_path, monkeypat
     parse_mock.assert_awaited_once()
     assert shown_dirs == [tmp_path]
     assert "Массовый парсинг завершен" in out_buf.getvalue()
+    assert "Новый отчёт не записан" in out_buf.getvalue()
 
     # 2. Failed pages retry fails -> cancels mass parse
     (tmp_path / "queue.txt").unlink()
@@ -255,3 +256,28 @@ def test_market_report_does_not_substitute_the_documentation_example(tmp_path, m
     market_report.show_market_analytics(tmp_path)
     assert "не найден" in out.getvalue()
     assert "150.00" not in out.getvalue()
+
+
+def test_full_pipeline_labels_previous_report_after_run_without_output(tmp_path, monkeypatch):
+    from funpay_analytics.engine.runner import run_pipeline
+
+    (tmp_path / "queue.txt").write_text("777:1\n", encoding="utf-8")
+    (tmp_path / "library_v2.json").write_text('{"777": {"status": "not_found"}}', encoding="utf-8")
+    report = tmp_path / "market_report_v2.json"
+    report.write_text('[{"total_earned": 999.0}]', encoding="utf-8")
+    before = report.stat().st_mtime_ns
+    out = StringIO()
+    console = Console(file=out, width=140, color_system=None)
+    monkeypatch.setattr(tui_scraping, "console", console)
+    monkeypatch.setattr(market_report, "console", console)
+    monkeypatch.setattr(tui_scraping, "async_confirm", AsyncMock(return_value=True))
+    monkeypatch.setattr(tui_scraping, "async_input", AsyncMock(return_value=""))
+    monkeypatch.setattr("builtins.input", lambda *_: "")
+    collect = AsyncMock(side_effect=AssertionError("unexpected network call"))
+
+    asyncio.run(tui_scraping.run_full_pipeline(tmp_path, collect_sellers=collect, parse_market=run_pipeline))
+    rendered = out.getvalue()
+    assert "Будет показана предыдущая сводка" in rendered
+    assert "Отчет обновлен" not in rendered
+    assert "999.00 RUB" in rendered
+    assert report.stat().st_mtime_ns == before

@@ -40,6 +40,14 @@ def _count_queue_sellers_sync(queue_file: Path) -> int:
         return len([line for line in f if line.strip() and not line.strip().startswith('#')])
 
 
+def _report_revision(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
 async def run_full_pipeline(
     base_dir: Path,
     *,
@@ -97,13 +105,23 @@ async def run_full_pipeline(
                 return
 
         console.print(f"\n[bold {FP_BLUE}]2. Запуск массового параллельного парсера FunPay...[/bold {FP_BLUE}]")
+        report_path = base_dir / "market_report_v2.json"
+        previous_report = await asyncio.to_thread(_report_revision, report_path)
         success = await parse_market(base_dir=str(base_dir)) if _accepts_base_dir(parse_market) else await parse_market()
+        current_report = await asyncio.to_thread(_report_revision, report_path)
         if success is False:
             console.print(
                 "\n[bold red][!] Внимание: Парсинг завершился с ошибками: часть задач не удалось обработать или сохранить![/bold red]"
             )
-        else:
+        elif current_report is not None and current_report != previous_report:
             console.print(f"\n[bold {FP_BLUE}]✅ Массовый парсинг завершен! Отчет обновлен в market_report_v2.json[/bold {FP_BLUE}]")
+        else:
+            console.print(f"\n[bold {FP_BLUE}]Массовый парсинг завершен. Новый отчёт не записан.[/bold {FP_BLUE}]")
+        legacy_report = base_dir / "market_report.json"
+        if current_report == previous_report and (
+            current_report is not None or await asyncio.to_thread(legacy_report.is_file)
+        ):
+            console.print("Будет показана предыдущая сводка.")
         await async_input("\nНажмите Enter для просмотра аналитики...")
         await asyncio.to_thread(show_market_analytics, base_dir)
     except (KeyboardInterrupt, asyncio.CancelledError):
