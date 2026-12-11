@@ -75,6 +75,34 @@ def test_empty_latest_profile_replaces_historical_profile_lots():
 
 
 
+def test_reimport_undated_json_keeps_first_collection_time(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    from funpay_analytics.harvest import json_importer
+
+    moments = iter(datetime(2025, 1, n, tzinfo=timezone.utc) for n in (1, 2, 3))
+
+    class ImportClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(moments)
+
+    init_db()
+    monkeypatch.setattr(json_importer, "datetime", ImportClock)
+    a = {"price": 100, "rating": 5, "text": "A", "date": "today"}
+    first_id = import_snapshot(tmp_path, "first", reviews=[a], lots=[])
+    import_snapshot(tmp_path, "second", reviews=[{**a, "price": 200}], lots=[])
+    assert import_seller_json(tmp_path / "first.json") == first_id
+    with get_db() as conn:
+        summary = SellerSummary.from_db(conn, 777)
+        times = conn.execute(
+            "SELECT json_extract(metadata_json, '$.collected_at') FROM raw_snapshots ORDER BY id"
+        ).fetchall()
+    assert summary is not None
+    assert summary.categories[0].total_rub == 200
+    assert [row[0] for row in times] == ["2025-01-01T00:00:00+00:00", "2025-01-02T00:00:00+00:00"]
+
+
 def test_snapshot_order_preserves_microseconds_across_offsets(tmp_path):
     init_db()
     for name, price, stamp in [

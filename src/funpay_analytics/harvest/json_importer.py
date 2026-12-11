@@ -2,6 +2,7 @@ import json
 from datetime import datetime, timezone
 
 from funpay_analytics.core import logger, to_price_minor
+from funpay_analytics.core.snapshot_time import parse_snapshot_time, snapshot_time_key
 from funpay_analytics.models import CandidateLotDict
 from funpay_analytics.storage.db import get_db
 from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_snapshot_with_status
@@ -22,24 +23,6 @@ def _has_db_snapshot_reference(source_type: str, content_sha256: str, *, db_open
             return cursor.fetchone() is not None
     except Exception:
         return db_opened
-
-
-def _parse_iso_datetime(val: object) -> datetime | None:
-    """Parses an ISO-8601 timestamp into an aware UTC datetime when possible."""
-    if not isinstance(val, str):
-        return None
-    text = val.strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def _parse_positive_int_id(val: object, field_name: str) -> int:
@@ -97,10 +80,11 @@ def import_seller_json(file_path):
         raise ValueError("Отсутствует или некорректен объект categories")
 
     raw_collected_at = data.get("collected_at")
-    if raw_collected_at is None or (isinstance(raw_collected_at, str) and not raw_collected_at.strip()):
+    undated = raw_collected_at is None or (isinstance(raw_collected_at, str) and not raw_collected_at.strip())
+    if undated:
         collected_at = datetime.now(timezone.utc).isoformat()
     else:
-        parsed_collected_dt = _parse_iso_datetime(raw_collected_at)
+        parsed_collected_dt = parse_snapshot_time(raw_collected_at)
         if parsed_collected_dt is None:
             raise ValueError(f"Некорректная дата collected_at: {raw_collected_at!r}")
         collected_at = parsed_collected_dt.isoformat()
@@ -236,11 +220,32 @@ def import_seller_json(file_path):
             meta_payload["truncated_by_limit"] = True
         if max_reviews is not None:
             meta_payload["max_reviews"] = max_reviews
-        metadata = json.dumps(meta_payload)
         with get_db() as conn:
             db_opened = True
             try:
                 cursor = conn.cursor()
+                cursor.execute("BEGIN IMMEDIATE")
+                conn.create_function("snapshot_time_key", 1, snapshot_time_key, deterministic=True)
+
+                if undated:
+                    previous = cursor.execute(
+                        """
+                        SELECT CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.collected_at') END,
+                               fetched_at_utc, created_at_utc
+                        FROM raw_snapshots
+                        WHERE source_type='seller_snapshot_v2' AND external_id=? AND content_sha256=?
+                        """,
+                        (str(seller_id), content_sha256),
+                    ).fetchone()
+                    if previous is not None:
+                        effective_time = next(
+                            (dt for value in previous if (dt := parse_snapshot_time(value)) is not None),
+                            None,
+                        )
+                        if effective_time is None:
+                            raise ValueError("У существующего снимка отсутствует корректная дата")
+                        collected_at = effective_time.isoformat()
+                        meta_payload["collected_at"] = collected_at
 
                 # Запись в raw_snapshots
                 cursor.execute('''
@@ -250,7 +255,7 @@ def import_seller_json(file_path):
                     parser_status=excluded.parser_status,
                     compressed_path=excluded.compressed_path,
                     metadata_json=excluded.metadata_json
-                ''', ('seller_snapshot_v2', str(seller_id), seller_id, content_sha256, compressed_path, parser_status, 'v2', metadata))
+                ''', ('seller_snapshot_v2', str(seller_id), seller_id, content_sha256, compressed_path, parser_status, 'v2', json.dumps(meta_payload)))
 
                 cursor.execute('''
                     SELECT id FROM raw_snapshots
@@ -273,10 +278,10 @@ def import_seller_json(file_path):
                 else:
                     existing_last_seen = existing_seller[0]
                     existing_reviews_count = existing_seller[1]
-                    new_dt = _parse_iso_datetime(collected_at)
+                    new_dt = parse_snapshot_time(collected_at)
 
                     if isinstance(existing_last_seen, str) and existing_last_seen.strip():
-                        old_dt = _parse_iso_datetime(existing_last_seen)
+                        old_dt = parse_snapshot_time(existing_last_seen)
                         if new_dt is not None and old_dt is not None:
                             should_update_seller = new_dt >= old_dt
                         else:
@@ -288,13 +293,13 @@ def import_seller_json(file_path):
                         SELECT COALESCE(fetched_at_utc, created_at_utc)
                         FROM raw_snapshots
                         WHERE seller_id = ? AND source_type = 'profile' AND parser_status = 'success'
-                        ORDER BY COALESCE(fetched_at_utc, created_at_utc) DESC, id DESC LIMIT 1
+                        ORDER BY COALESCE(snapshot_time_key(fetched_at_utc), snapshot_time_key(created_at_utc)) DESC, id DESC LIMIT 1
                         """,
                         (seller_id,),
                     )
                     latest_profile_row = cursor.fetchone()
                     if should_update_seller and latest_profile_row and latest_profile_row[0] and new_dt is not None:
-                        prof_dt = _parse_iso_datetime(str(latest_profile_row[0]).replace(" ", "T"))
+                        prof_dt = parse_snapshot_time(str(latest_profile_row[0]).replace(" ", "T"))
                         if prof_dt is not None and new_dt < prof_dt:
                             should_update_seller = False
 
