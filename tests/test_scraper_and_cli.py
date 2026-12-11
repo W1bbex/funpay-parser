@@ -1225,3 +1225,34 @@ def test_single_seller_parse_limited_does_not_overwrite_full_report(tmp_path, mo
     sample_file = reports_dir / "samples" / "seller_1804150_limit_10.json"
     assert sample_file.exists()
     assert json.loads(sample_file.read_text(encoding="utf-8"))["total_reviews"] == 10
+
+
+def test_show_seller_returns_nonzero_exit_code_on_errors(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    out_buf = StringIO()
+    monkeypatch.setattr(show_seller, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(show_seller, "console", Console(file=out_buf, force_terminal=False))
+
+    monkeypatch.setattr("sys.argv", ["show_seller.py", str(tmp_path / "missing.json")])
+    assert show_seller.main() == 1
+
+    monkeypatch.setattr("sys.argv", ["show_seller.py", "not-an-id"])
+    assert show_seller.main() == 1
+
+    valid_json = tmp_path / "seller_999000.json"
+    valid_json.write_text(
+        json.dumps({"seller_id": "999000", "username": "OkSeller", "total_reviews": 0, "categories": {}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("sys.argv", ["show_seller.py", str(valid_json)])
+    assert show_seller.main() == 0
+
+    proc = subprocess.run(
+        [sys.executable, str(show_seller.__file__), str(tmp_path / "absent.json")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 1

@@ -68,7 +68,7 @@ BANNER = f"""[bold {FP_BLUE}]╭────────────────
 ╰──────────────────────────────────────────────────────────────────╯[/bold {FP_BLUE}]"""
 
 
-def main() -> None:
+def main() -> int:
     from utils import extract_user_id
     from funpay_analytics.models import SellerSummary
     from funpay_analytics.storage.db import get_db
@@ -96,7 +96,7 @@ def main() -> None:
         if is_json_path_arg:
             if not raw_path.is_file():
                 console.print(f"[bold red]❌ Файл отчета {escape(str(raw_path))} не найден![/bold red]")
-                return
+                return 1
             report_file = raw_path
             seller_id = extract_user_id(raw_stripped)
             prefer_json = True
@@ -106,7 +106,7 @@ def main() -> None:
                 console.print(
                     f"[bold red]❌ Некорректный аргумент {escape(raw_arg)}: укажите числовой ID продавца, URL профиля или путь к .json.[/bold red]"
                 )
-                return
+                return 1
             report_file = BASE_DIR / "reports_v2" / f"seller_{seller_id}.json"
 
     start_time = time.perf_counter()
@@ -132,10 +132,10 @@ def main() -> None:
                     summary.seller_id = int(seller_id)
             else:
                 console.print("[bold red]❌ Некорректный формат отчета (ожидается dict)[/bold red]")
-                return
+                return 1
         except Exception as e:
             console.print(f"[bold red]❌ Ошибка чтения отчета {escape(report_file.name)}: {escape(str(e))}[/bold red]")
-            return
+            return 1
 
     elapsed = time.perf_counter() - start_time
 
@@ -143,7 +143,7 @@ def main() -> None:
         console.print(
             f"[bold red]Файл отчета {escape(str(report_file))} не найден и продавец ID {escape(seller_id or 'Unknown')} отсутствует в БД![/bold red]"
         )
-        return
+        return 1
 
     safe_username = escape(str(summary.username))
     safe_report_name = escape(report_file.name)
@@ -181,7 +181,8 @@ def main() -> None:
         console.print(f"[{FP_BLUE}]Данные получены напрямую из SQLite базы данных.[/{FP_BLUE}]\n")
     else:
         console.print(f"[{FP_BLUE}]Отчет загружен из {safe_report_path}[/{FP_BLUE}]\n")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
