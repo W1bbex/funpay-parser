@@ -17,9 +17,9 @@ from funpay_analytics.core import (
     get_browser_for_proxy,
     get_user_agent_for_browser,
     load_proxies,
-    parse_price,
     sanitize_proxy_secrets,
 )
+from funpay_analytics.core.money import sum_review_prices_minor
 from funpay_analytics.scraper.client import FUNPAY_COOKIES, parse_profile
 from funpay_analytics.tui.console import FP_BLUE, FP_WHITE, async_confirm, async_input, async_prompt, console
 from funpay_analytics.tui.market_report import show_market_analytics
@@ -209,7 +209,7 @@ async def run_single_seller_parse(base_dir: Path) -> None:
         for cat_name, cat_data in categories.items():
             revs = (cat_data.get("reviews") or []) if isinstance(cat_data, dict) else []
             lots = (cat_data.get("candidate_lots") or []) if isinstance(cat_data, dict) else []
-            total_sum = sum(parse_price(r.get("price")) for r in revs if isinstance(r, dict))
+            total_sum = sum_review_prices_minor(revs) / 100
             table.add_row(escape(str(cat_name)), str(len(revs)), f"{total_sum:,.2f} RUB", str(len(lots)))
 
         console.print(table)

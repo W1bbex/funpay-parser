@@ -5,6 +5,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any
 
+from funpay_analytics.core.money import sum_review_prices_minor
 from funpay_analytics.core.snapshot_time import snapshot_time_key
 
 if sys.version_info >= (3, 11):
@@ -73,8 +74,6 @@ class SellerSummary:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SellerSummary:
         """Constructs a SellerSummary from a report dict (e.g. from JSON)."""
-        from funpay_analytics.core import parse_price
-
         if not isinstance(data, dict):
             raise ValueError(f"Ожидается dict для SellerSummary.from_dict, получен {type(data).__name__}")
 
@@ -108,11 +107,7 @@ class SellerSummary:
                 lots = cat_val.get("candidate_lots") or []
                 rev_count = len(revs) if isinstance(revs, list) else 0
                 lot_count = len(lots) if isinstance(lots, list) else 0
-                total_sum = 0.0
-                if isinstance(revs, list):
-                    for r in revs:
-                        if isinstance(r, dict):
-                            total_sum += parse_price(r.get("price"))
+                total_sum = sum_review_prices_minor(revs) / 100 if isinstance(revs, list) else 0.0
                 categories.append(
                     CategorySummary(
                         name=str(cat_name),

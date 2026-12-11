@@ -6,6 +6,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from funpay_analytics.core import parse_price
+from funpay_analytics.core.money import sum_review_prices_minor
 from funpay_analytics.tui.console import FP_BLUE, FP_WHITE, console
 
 
@@ -43,6 +44,7 @@ def show_market_analytics(base_dir: Path) -> None:
             continue
         s_earned = s.get("total_earned")
         calc_s_earned = 0.0
+        has_review_data = False
         for cat, c_data in (s.get("categories") or {}).items():
             if not isinstance(c_data, dict):
                 continue
@@ -56,8 +58,9 @@ def show_market_analytics(base_dir: Path) -> None:
             # v2 schema: {"reviews": [...], "candidate_lots": [...]}
             elif "reviews" in c_data:
                 revs = c_data.get("reviews") or []
+                has_review_data = True
                 cnt = len(revs)
-                ernd = sum(parse_price(r.get("price")) for r in revs if isinstance(r, dict))
+                ernd = sum_review_prices_minor(revs) / 100
             else:
                 cnt = 0
                 ernd = 0.0
@@ -66,7 +69,7 @@ def show_market_analytics(base_dir: Path) -> None:
             categories[cat]["earned"] += ernd
             calc_s_earned += ernd
 
-        if s_earned is not None:
+        if s_earned is not None and not has_review_data:
             total_earned += parse_price(s_earned)
         else:
             total_earned += calc_s_earned

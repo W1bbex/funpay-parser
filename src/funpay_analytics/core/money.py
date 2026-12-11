@@ -166,3 +166,15 @@ def parse_price(val: Any) -> float:
 
 
 __all__ = ["parse_price", "to_price_minor"]
+
+
+
+def sum_review_prices_minor(reviews: list[Any]) -> int:
+    total = 0
+    for review in reviews:
+        if isinstance(review, dict):
+            try:
+                total += to_price_minor(review.get("price"), expected_currency="RUB")
+            except ValueError:
+                continue
+    return total

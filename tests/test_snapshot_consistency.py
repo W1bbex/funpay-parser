@@ -121,3 +121,14 @@ def test_snapshot_order_preserves_microseconds_across_offsets(tmp_path):
     assert summary is not None
     assert summary.username == "Newest"
     assert summary.categories[0].total_rub == 200
+
+
+def test_json_and_sqlite_sum_the_same_rounded_review_prices(tmp_path):
+    init_db()
+    review = {"price": 1.005, "rating": 5, "text": "Review", "date": "today"}
+    import_snapshot(tmp_path, "money", reviews=[review, review], lots=[])
+    direct = SellerSummary.from_dict(json.loads((tmp_path / "money.json").read_text(encoding="utf-8")))
+    with get_db() as conn:
+        imported = SellerSummary.from_db(conn, 777)
+    assert imported is not None
+    assert direct.categories[0].total_rub == imported.categories[0].total_rub == 2.0
