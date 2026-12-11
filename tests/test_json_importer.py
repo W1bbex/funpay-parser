@@ -723,6 +723,58 @@ def test_rollback_preserves_raw_gzip_when_committed_by_peer(tmp_path, monkeypatc
     assert importer_mod._has_db_snapshot_reference("seller_snapshot_v2", sha256, db_opened=True) is True
 
 
+def test_two_incomplete_snapshots_without_complete_keep_total_consistent_with_breakdown(tmp_path):
+    from funpay_analytics.models import SellerSummary
+
+    snap1 = {
+        "schema_version": 2,
+        "seller_id": "818181",
+        "username": "PartialSeller",
+        "currency": "RUB",
+        "status": "partial",
+        "pagination_truncated": True,
+        "total_reviews": 1,
+        "collected_at": "2026-12-01T10:00:00Z",
+        "categories": {
+            "Keys": {"reviews": [{"price": 100.0, "rating": 5, "text": "r1", "date": "вчера"}], "candidate_lots": []}
+        },
+    }
+    snap2 = {
+        "schema_version": 2,
+        "seller_id": "818181",
+        "username": "PartialSeller",
+        "currency": "RUB",
+        "status": "partial",
+        "pagination_truncated": True,
+        "total_reviews": 2,
+        "collected_at": "2026-12-02T10:00:00Z",
+        "categories": {
+            "Keys": {
+                "reviews": [
+                    {"price": 100.0, "rating": 5, "text": "r1", "date": "сегодня"},
+                    {"price": 150.0, "rating": 5, "text": "r2", "date": "сегодня"},
+                ],
+                "candidate_lots": [],
+            }
+        },
+    }
+    f1 = tmp_path / "p1.json"
+    f2 = tmp_path / "p2.json"
+    f1.write_text(json.dumps(snap1), encoding="utf-8")
+    f2.write_text(json.dumps(snap2), encoding="utf-8")
+
+    import_seller_json(str(f1))
+    import_seller_json(str(f2))
+
+    with get_db() as conn:
+        summary = SellerSummary.from_db(conn, 818181)
+
+    assert summary is not None
+    assert summary.is_complete is False
+    assert summary.total_reviews == 2
+    assert sum(c.review_count for c in summary.categories) == 2
+
+
 @pytest.mark.parametrize("bad_price", ["10 EUR", "10 €", "15 USD", "$15", "€ 10 RUB"])
 def test_import_seller_json_rejects_mismatched_currency_in_prices(tmp_path, bad_price):
     payload_review = get_base_contract()

@@ -204,20 +204,29 @@ class SellerSummary:
         review_snap_row = cursor.fetchone()
         is_complete = True
         completeness_status = "complete"
+        snap_total_reviews: int | None = None
         if review_snap_row is not None:
             snap_status = review_snap_row[1]
             snap_meta_raw = review_snap_row[2]
+            meta_obj: dict[str, Any] | None = None
+            if isinstance(snap_meta_raw, str) and snap_meta_raw:
+                try:
+                    parsed_meta = json.loads(snap_meta_raw)
+                    if isinstance(parsed_meta, dict):
+                        meta_obj = parsed_meta
+                except ValueError:
+                    meta_obj = None
+            if meta_obj is not None:
+                raw_snap_total = meta_obj.get("total_reviews")
+                if isinstance(raw_snap_total, int) and not isinstance(raw_snap_total, bool) and raw_snap_total >= 0:
+                    snap_total_reviews = raw_snap_total
+
             if snap_status in ("partial", "limited"):
                 is_complete = False
                 completeness_status = str(snap_status)
-            elif isinstance(snap_meta_raw, str) and snap_meta_raw:
-                try:
-                    meta_obj = json.loads(snap_meta_raw)
-                    if isinstance(meta_obj, dict) and meta_obj.get("is_complete") is False:
-                        is_complete = False
-                        completeness_status = "partial" if meta_obj.get("is_partial") else "limited"
-                except ValueError:
-                    pass
+            elif meta_obj is not None and meta_obj.get("is_complete") is False:
+                is_complete = False
+                completeness_status = "partial" if meta_obj.get("is_partial") else "limited"
             cursor.execute(
                 """
                 SELECT category_text, COUNT(*) as rev_c, COALESCE(SUM(price_minor), 0) as sum_minor
@@ -320,7 +329,15 @@ class SellerSummary:
                 )
             )
 
-        if not total_reviews and categories:
+        if not is_complete:
+            total_reviews = (
+                snap_total_reviews
+                if snap_total_reviews is not None
+                else sum(c.review_count for c in categories)
+            )
+        elif snap_total_reviews is not None:
+            total_reviews = snap_total_reviews
+        elif not total_reviews and categories:
             total_reviews = sum(c.review_count for c in categories)
 
         categories.sort(key=lambda c: c.total_rub, reverse=True)

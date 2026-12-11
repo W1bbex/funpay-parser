@@ -228,6 +228,7 @@ def import_seller_json(file_path):
             "currency": currency,
             "collected_at": collected_at,
             "is_complete": is_complete,
+            "total_reviews": reviews_count,
         }
         if is_partial:
             meta_payload["is_partial"] = True
@@ -298,8 +299,23 @@ def import_seller_json(file_path):
                             should_update_seller = False
 
                     if should_update_seller:
+                        has_complete_snapshot = False
+                        if not is_complete:
+                            cursor.execute(
+                                """
+                                SELECT 1 FROM raw_snapshots
+                                WHERE seller_id = ?
+                                  AND source_type IN ('seller_snapshot_v2', 'reviews')
+                                  AND parser_status = 'success'
+                                LIMIT 1
+                                """,
+                                (seller_id,),
+                            )
+                            has_complete_snapshot = cursor.fetchone() is not None
                         next_reviews_count = (
-                            reviews_count if (is_complete or existing_reviews_count is None) else existing_reviews_count
+                            reviews_count
+                            if (is_complete or existing_reviews_count is None or not has_complete_snapshot)
+                            else existing_reviews_count
                         )
                         cursor.execute(
                             "UPDATE sellers SET name=?, reviews_count=?, last_seen_at=? WHERE id=?",
