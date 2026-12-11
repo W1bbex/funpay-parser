@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 import re
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -59,11 +61,12 @@ def _has_db_profile_reference(content_sha256: str, *, db_opened: bool) -> bool:
     """Checks whether a committed profile snapshot row references the given SHA-256."""
     try:
         with get_db() as check_conn:
-            row = check_conn.execute(
+            cursor = check_conn.cursor()
+            cursor.execute(
                 "SELECT 1 FROM raw_snapshots WHERE source_type = 'profile' AND content_sha256 = ? LIMIT 1",
                 (content_sha256,),
-            ).fetchone()
-            return row is not None
+            )
+            return cursor.fetchone() is not None
     except Exception:
         return db_opened
 
@@ -108,7 +111,7 @@ def import_profile_from_file(
         raise ValueError("Не удалось определить ID продавца из HTML")
 
     if observed_at is None:
-        observed_dt = datetime.now(timezone.utc)
+        observed_dt = datetime.fromtimestamp(os.path.getmtime(file_path), tz=timezone.utc)
     elif isinstance(observed_at, datetime):
         observed_dt = observed_at.replace(tzinfo=timezone.utc) if observed_at.tzinfo is None else observed_at.astimezone(timezone.utc)
     else:
@@ -117,6 +120,7 @@ def import_profile_from_file(
             raise ValueError(f"Некорректная дата observed_at: {observed_at!r}")
         observed_dt = parsed_obs
     observed_at_utc = observed_dt.isoformat()
+    imported_at_utc = datetime.now(timezone.utc).isoformat()
 
     profile_data, category_names = parse_profile(html_content, profile_data=profile_data)
 
@@ -159,13 +163,42 @@ def import_profile_from_file(
                 cursor = conn.cursor()
 
                 cursor.execute('''
-                    INSERT INTO raw_snapshots (source_type, external_id, seller_id, content_sha256, compressed_path, parser_status, parser_version, fetched_at_utc)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    SELECT id, fetched_at_utc FROM raw_snapshots
+                    WHERE source_type=? AND external_id=? AND content_sha256=?
+                ''', ('profile', str(seller_id), content_sha256))
+                existing_snap_row = cursor.fetchone()
+                reimported_existing_snapshot = existing_snap_row is not None
+                if existing_snap_row is not None and observed_at is None and existing_snap_row[1]:
+                    parsed_existing_dt = _parse_iso_datetime(str(existing_snap_row[1]).replace(" ", "T"))
+                    if parsed_existing_dt is not None:
+                        observed_dt = parsed_existing_dt
+                        observed_at_utc = observed_dt.isoformat()
+
+                snap_metadata = json.dumps({"observed_at": observed_at_utc, "imported_at": imported_at_utc})
+
+                cursor.execute('''
+                    INSERT INTO raw_snapshots (source_type, external_id, seller_id, content_sha256, compressed_path, parser_status, parser_version, fetched_at_utc, metadata_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(source_type, external_id, content_sha256) DO UPDATE SET
                     parser_status='success',
                     compressed_path=excluded.compressed_path,
-                    fetched_at_utc=excluded.fetched_at_utc
-                ''', ('profile', str(seller_id), seller_id, content_sha256, compressed_path, 'success', 'v1', observed_at_utc))
+                    fetched_at_utc=CASE
+                        WHEN ? THEN excluded.fetched_at_utc
+                        ELSE COALESCE(raw_snapshots.fetched_at_utc, excluded.fetched_at_utc)
+                    END,
+                    metadata_json=excluded.metadata_json
+                ''', (
+                    'profile',
+                    str(seller_id),
+                    seller_id,
+                    content_sha256,
+                    compressed_path,
+                    'success',
+                    'v1',
+                    observed_at_utc,
+                    snap_metadata,
+                    observed_at is not None,
+                ))
 
                 cursor.execute('''
                     SELECT id FROM raw_snapshots
@@ -199,6 +232,18 @@ def import_profile_from_file(
                             should_update_current_state = observed_dt >= old_dt
                         else:
                             should_update_current_state = observed_at_utc >= existing_last_seen.strip()
+
+                    if should_update_current_state and reimported_existing_snapshot and observed_at is None:
+                        cursor.execute(
+                            """
+                            SELECT 1 FROM raw_snapshots
+                            WHERE seller_id = ? AND source_type = 'profile' AND parser_status = 'success' AND id > ?
+                            LIMIT 1
+                            """,
+                            (seller_id, snapshot_id),
+                        )
+                        if cursor.fetchone() is not None:
+                            should_update_current_state = False
 
                     if should_update_current_state:
                         cursor.execute('''

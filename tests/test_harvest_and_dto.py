@@ -523,3 +523,81 @@ def test_profile_harvester_skips_stale_overwrite_and_batches_lots(tmp_path, monk
         assert lot2["is_active"] == 1
         snap_cnt = conn.execute("SELECT COUNT(*) FROM lot_snapshots WHERE seller_id=333").fetchone()[0]
         assert snap_cnt == 549
+
+
+def test_profile_harvester_old_new_old_sequence_uses_collection_time(tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(tmp_path / "sequence.sqlite3"))
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path / "data"))
+    init_db()
+
+    old_file = tmp_path / "old_profile.html"
+    new_file = tmp_path / "new_profile.html"
+    old_file.write_text("<html><body>old</body></html>", encoding="utf-8")
+    new_file.write_text("<html><body>new</body></html>", encoding="utf-8")
+
+    # Set distinct collection mtimes: old=1000s, new=2000s
+    os.utime(old_file, (1_700_000_000, 1_700_000_000))
+    os.utime(new_file, (1_700_005_000, 1_700_005_000))
+
+    old_parsed = SimpleNamespace(
+        user_id=444,
+        username="OldSeller",
+        status_text="OldStatus",
+        registration_date_text="Reg",
+        rating=SimpleNamespace(stars=4.5, reviews_amount=10),
+        offers={
+            "game": {
+                1: [
+                    SimpleNamespace(
+                        id="1001",
+                        title="Old Lot",
+                        price=SimpleNamespace(value=100),
+                        raw_source=None,
+                        auto_delivery=False,
+                    )
+                ]
+            }
+        },
+    )
+    new_parsed = SimpleNamespace(
+        user_id=444,
+        username="NewSeller",
+        status_text="NewStatus",
+        registration_date_text="Reg",
+        rating=SimpleNamespace(stars=5.0, reviews_amount=25),
+        offers={
+            "game": {
+                1: [
+                    SimpleNamespace(
+                        id="2002",
+                        title="New Lot",
+                        price=SimpleNamespace(value=200),
+                        raw_source=None,
+                        auto_delivery=True,
+                    )
+                ]
+            }
+        },
+    )
+
+    with patch("funpay_analytics.harvest.profile_harvester.ProfilePageParser") as mock_parser_cls:
+        mock_parser_cls.return_value.parse.side_effect = [old_parsed, new_parsed, old_parsed]
+
+        # 1. Import old -> 2. Import new -> 3. Re-import old (even after mtime refresh)
+        import_profile_from_file(str(old_file))
+        import_profile_from_file(str(new_file))
+        os.utime(old_file, (1_700_010_000, 1_700_010_000))
+        import_profile_from_file(str(old_file))
+
+    with get_db() as conn:
+        seller = conn.execute("SELECT name, status, reviews_count FROM sellers WHERE id=444").fetchone()
+        assert seller["name"] == "NewSeller"
+        assert seller["status"] == "NewStatus"
+        assert seller["reviews_count"] == 25
+
+        lot_old = conn.execute("SELECT is_active FROM lots WHERE id=1001").fetchone()
+        lot_new = conn.execute("SELECT is_active FROM lots WHERE id=2002").fetchone()
+        assert lot_old["is_active"] == 0
+        assert lot_new["is_active"] == 1

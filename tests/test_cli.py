@@ -74,6 +74,21 @@ def test_cli_import_profile_success(monkeypatch, capsys):
     assert "продавца 9001, обновлено 14 лотов" in capsys.readouterr().out
 
 
+def test_cli_import_profile_forwards_observed_at(monkeypatch, capsys):
+    with patch(
+        "funpay_analytics.harvest.profile_harvester.import_profile_from_file",
+        return_value=(9002, 3),
+    ) as mock_import:
+        monkeypatch.setattr(
+            "sys.argv",
+            ["funpay-analytics", "import-profile", "--html", "old.html", "--observed-at", "2026-12-01T10:00:00Z"],
+        )
+        cli.main()
+
+    mock_import.assert_called_once_with("old.html", observed_at="2026-12-01T10:00:00Z")
+    assert "продавца 9002, обновлено 3 лотов" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     ("argv", "patch_target", "expected_err"),
     [

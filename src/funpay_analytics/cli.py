@@ -39,6 +39,11 @@ def main() -> None:
     # import-profile
     import_profile_parser = subparsers.add_parser("import-profile", help="Импортировать профиль продавца из HTML файла")
     import_profile_parser.add_argument("--html", required=True, help="Путь к HTML файлу профиля")
+    import_profile_parser.add_argument(
+        "--observed-at",
+        default=None,
+        help="ISO-8601 время сбора снимка (по умолчанию берется время модификации файла)",
+    )
 
     args = parser.parse_args()
 
@@ -73,7 +78,12 @@ def main() -> None:
         try:
             import funpay_analytics.harvest.profile_harvester as profile_harvester
 
-            seller_id, lots_count = profile_harvester.import_profile_from_file(args.html)
+            if args.observed_at is not None:
+                seller_id, lots_count = profile_harvester.import_profile_from_file(
+                    args.html, observed_at=args.observed_at
+                )
+            else:
+                seller_id, lots_count = profile_harvester.import_profile_from_file(args.html)
             print(f"Успешно импортирован профиль продавца {seller_id}, обновлено {lots_count} лотов.")
         except Exception as e:
             print(f"Ошибка импорта профиля: {e}", file=sys.stderr)
