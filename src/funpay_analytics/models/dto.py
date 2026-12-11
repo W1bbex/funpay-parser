@@ -70,6 +70,7 @@ class SellerSummary:
     categories: list[CategorySummary] = field(default_factory=list)
     is_complete: bool = True
     completeness_status: str = "complete"
+    profile_lot_counts: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SellerSummary:
@@ -262,54 +263,40 @@ class SellerSummary:
                 for row in cursor.fetchall()
             }
 
-        # Aggregate lots strictly from the latest valid snapshot of the matching type
+        lot_counts: dict[str, int] = {}
+        if review_snap_row is not None:
+            cursor.execute(
+                """
+                SELECT category_text, COUNT(DISTINCT lot_id)
+                FROM snapshot_candidate_lots
+                WHERE raw_snapshot_id = ?
+                GROUP BY category_text
+                """,
+                (review_snap_row[0],),
+            )
+            lot_counts = {row[0]: int(row[1]) for row in cursor.fetchall()}
+
         cursor.execute(
             f"""
-            SELECT rs.id, rs.source_type
-            FROM raw_snapshots rs
-            WHERE rs.seller_id = ?
-              AND rs.source_type IN ('seller_snapshot_v2', 'profile')
-              AND (
-                  rs.parser_status IN ('success', 'partial', 'limited')
-                  OR (
-                      COALESCE(rs.parser_status, 'pending') NOT IN ('failed', 'error')
-                      AND (
-                          EXISTS (SELECT 1 FROM snapshot_candidate_lots scl WHERE scl.raw_snapshot_id = rs.id)
-                          OR EXISTS (SELECT 1 FROM lot_snapshots ls WHERE ls.raw_snapshot_id = rs.id)
+            SELECT COALESCE(ls.native_section_name, 'Unknown'), COUNT(DISTINCT ls.lot_id)
+            FROM lot_snapshots ls
+            WHERE ls.seller_id = ? AND ls.raw_snapshot_id = (
+                SELECT rs.id FROM raw_snapshots rs
+                WHERE rs.seller_id = ? AND rs.source_type = 'profile'
+                  AND (
+                      rs.parser_status IN ('success', 'partial', 'limited')
+                      OR (
+                          COALESCE(rs.parser_status, 'pending') NOT IN ('failed', 'error')
+                          AND EXISTS (SELECT 1 FROM lot_snapshots p WHERE p.raw_snapshot_id = rs.id)
                       )
                   )
-              )
-            ORDER BY {completeness_rank_expr} DESC, {snapshot_order_expr} DESC, rs.id DESC LIMIT 1
+                ORDER BY {completeness_rank_expr} DESC, {snapshot_order_expr} DESC, rs.id DESC LIMIT 1
+            )
+            GROUP BY COALESCE(ls.native_section_name, 'Unknown')
             """,
-            (seller_id,),
+            (seller_id, seller_id),
         )
-        lot_snap_row = cursor.fetchone()
-        lot_counts: dict[str, int] = {}
-        if lot_snap_row is not None:
-            latest_snap_id, latest_source_type = lot_snap_row[0], lot_snap_row[1]
-            if latest_source_type == "seller_snapshot_v2":
-                cursor.execute(
-                    """
-                    SELECT scl.category_text, COUNT(DISTINCT scl.lot_id) as lot_c
-                    FROM snapshot_candidate_lots scl
-                    WHERE scl.raw_snapshot_id = ?
-                    GROUP BY scl.category_text
-                    """,
-                    (latest_snap_id,),
-                )
-                lot_counts = {row[0]: int(row[1]) for row in cursor.fetchall()}
-            else:
-                cursor.execute(
-                    """
-                    SELECT COALESCE(ls.native_section_name, 'Unknown') as cat_name, COUNT(DISTINCT ls.lot_id) as lot_c
-                    FROM lot_snapshots ls
-                    WHERE ls.seller_id = ?
-                      AND ls.raw_snapshot_id = ?
-                    GROUP BY COALESCE(ls.native_section_name, 'Unknown')
-                    """,
-                    (seller_id, latest_snap_id),
-                )
-                lot_counts = {row[0]: int(row[1]) for row in cursor.fetchall()}
+        profile_lot_counts = {row[0]: int(row[1]) for row in cursor.fetchall()}
 
         all_cat_names = set(cat_stats.keys()) | set(lot_counts.keys())
         categories: list[CategorySummary] = []
@@ -344,6 +331,7 @@ class SellerSummary:
             rating=rating,
             source="sqlite",
             categories=categories,
+            profile_lot_counts=profile_lot_counts,
             is_complete=is_complete,
             completeness_status=completeness_status,
         )

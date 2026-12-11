@@ -150,6 +150,7 @@ def main() -> int:
     safe_report_path = escape(str(report_file))
     total_reviews = summary.total_reviews
     categories = summary.categories
+    sales_categories = sum(cat.review_count > 0 for cat in categories)
 
     console.print(f"\n[bold {FP_BLUE}]✅ Данные загружены за {elapsed:.3f} сек![/bold {FP_BLUE}]")
 
@@ -157,7 +158,7 @@ def main() -> int:
     console.print(Panel(
         f"[{FP_BLUE}]Никнейм:[/{FP_BLUE}] [bold {FP_WHITE}]{safe_username}[/bold {FP_WHITE}] [{FP_BLUE}](ID: {summary.seller_id}){rating_str}[/{FP_BLUE}]\n"
         f"[{FP_BLUE}]Всего отзывов:[/{FP_BLUE}] [bold {FP_BLUE}]{total_reviews:,}[/bold {FP_BLUE}]\n"
-        f"[{FP_BLUE}]Категорий с продажами:[/{FP_BLUE}] [bold {FP_BLUE}]{len(categories)}[/bold {FP_BLUE}]\n"
+        f"[{FP_BLUE}]Категорий с продажами:[/{FP_BLUE}] [bold {FP_BLUE}]{sales_categories}[/bold {FP_BLUE}]\n"
         f"[{FP_BLUE}]Источник данных:[/{FP_BLUE}] [bold {'#28A745' if summary.source == 'sqlite' else FP_BLUE}]{'SQLite (analytics.sqlite3)' if summary.source == 'sqlite' else safe_report_name}[/]",
         title=f"[bold {FP_WHITE}]👤 Профиль: {safe_username}[/bold {FP_WHITE}]",
         border_style=FP_BLUE
@@ -177,6 +178,13 @@ def main() -> int:
         table.add_row(escape(str(cat.name)), f"{cat.review_count:,}", f"{cat.total_rub:,.2f} RUB", str(cat.lot_count))
 
     console.print(table)
+    if summary.profile_lot_counts:
+        profile = Table(title="Ассортимент HTML-профиля", border_style=FP_BLUE)
+        profile.add_column("Раздел")
+        profile.add_column("Лотов", justify="right")
+        for section, count in sorted(summary.profile_lot_counts.items()):
+            profile.add_row(escape(section), str(count))
+        console.print(profile)
     if summary.source == "sqlite":
         console.print(f"[{FP_BLUE}]Данные получены напрямую из SQLite базы данных.[/{FP_BLUE}]\n")
     else:

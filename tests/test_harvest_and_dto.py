@@ -185,7 +185,8 @@ def test_seller_summary_from_db_ignores_failed_snapshots_and_groups_unknown(tmp_
         assert summary is not None
         by_name = {c.name: c for c in summary.categories}
         assert by_name["Keys"].total_rub == 100.0
-        assert by_name["Unknown"].lot_count == 2
+        assert "Unknown" not in by_name
+        assert summary.profile_lot_counts == {"Unknown": 2}
 
 
 def test_lot_filter_word_boundary_prevents_substring_false_matches():

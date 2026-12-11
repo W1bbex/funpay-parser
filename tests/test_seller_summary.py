@@ -262,7 +262,7 @@ def test_seller_summary_from_db_deduplicates_multiple_historical_snapshots():
         assert summary.categories[0].total_rub == 400.0
 
 
-def test_seller_summary_from_db_html_profile_fallback_for_lots():
+def test_seller_summary_from_db_exposes_profile_assortment_separately():
     init_db()
     with get_db() as conn:
         cursor = conn.cursor()
@@ -288,9 +288,8 @@ def test_seller_summary_from_db_html_profile_fallback_for_lots():
 
         summary = SellerSummary.from_db(conn, 902)
         assert summary is not None
-        assert len(summary.categories) == 1
-        assert summary.categories[0].name == "Steam Gifts"
-        assert summary.categories[0].lot_count == 2
+        assert summary.categories == []
+        assert summary.profile_lot_counts == {"Steam Gifts": 2}
 
 
 def test_seller_summary_from_dict_preserves_rating():

@@ -123,6 +123,27 @@ def test_snapshot_order_preserves_microseconds_across_offsets(tmp_path):
     assert summary.categories[0].total_rub == 200
 
 
+def test_newer_html_profile_keeps_candidates_from_review_snapshot(tmp_path):
+    init_db()
+    lot = {"id": 101, "section": "Steam", "text": "Matched", "price": 100}
+    review = {"price": 100, "rating": 5, "text": "Review", "date": "today"}
+    import_snapshot(tmp_path, "matched", reviews=[review], lots=[lot])
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO raw_snapshots (id, source_type, seller_id, parser_status, fetched_at_utc) "
+            "VALUES (99, 'profile', 777, 'success', '9999-01-01T00:00:00Z')"
+        )
+        conn.execute("INSERT INTO lots (id, seller_id) VALUES (102, 777)")
+        conn.execute(
+            "INSERT INTO lot_snapshots (lot_id, seller_id, native_section_name, raw_snapshot_id) "
+            "VALUES (102, 777, 'Assortment', 99)"
+        )
+        summary = SellerSummary.from_db(conn, 777)
+    assert summary is not None
+    assert [(c.name, c.lot_count) for c in summary.categories] == [("Steam", 1)]
+    assert summary.profile_lot_counts == {"Assortment": 1}
+
+
 def test_json_and_sqlite_sum_the_same_rounded_review_prices(tmp_path):
     init_db()
     review = {"price": 1.005, "rating": 5, "text": "Review", "date": "today"}
