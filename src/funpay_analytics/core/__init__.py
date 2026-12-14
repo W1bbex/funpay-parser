@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from funpay_analytics.core.fs import atomic_write_json, atomic_write_lines, resolve_base_dir
 from funpay_analytics.core.logging import is_running_under_pytest, logger, setup_file_logging
-from funpay_analytics.core.money import parse_price, to_price_minor
+from funpay_analytics.core.money import extract_price_and_currency, parse_price, to_price_minor
 from funpay_analytics.core.proxies import (
     IMPERSONATES,
     extract_user_id,
@@ -19,6 +19,7 @@ __all__ = [
     "IMPERSONATES",
     "atomic_write_json",
     "atomic_write_lines",
+    "extract_price_and_currency",
     "extract_user_id",
     "get_browser_for_proxy",
     "get_sec_ch_ua",

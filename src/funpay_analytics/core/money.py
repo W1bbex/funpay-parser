@@ -33,11 +33,11 @@ _UNIT_DENOM_RE = re.compile(r"^(?:\d+\s*)?[a-zA-Zа-яА-ЯёЁ]+\.?$")
 _STRICT_NUMBER_PATTERN = (
     r"(?:"
     r"\.\d+"
-    r"|\d{1,3}(?:\.\d{3})+\.\d{2}"
-    r"|\d{1,3}(?:\.\d{3})+,\d+"
-    r"|\d{1,3}(?:,\d{3})+\.\d+"
-    r"|\d{1,3}(?: \d{3})+(?:[.,]\d+)?"
-    r"|\d{1,3}(?:,\d{3})+"
+    r"|[1-9]\d{0,2}(?:\.\d{3})+\.\d{2}"
+    r"|[1-9]\d{0,2}(?:\.\d{3})+,\d+"
+    r"|[1-9]\d{0,2}(?:,\d{3})+\.\d+"
+    r"|[1-9]\d{0,2}(?: \d{3})+(?:[.,]\d+)?"
+    r"|[1-9]\d{0,2}(?:,\d{3})+"
     r"|\d+(?:[.,]\d+)?"
     r")"
 )
@@ -64,7 +64,7 @@ def _normalize_numeric_token(num: str) -> str:
             return num.replace(",", "")
         return num.replace(".", "").replace(",", ".")
     if "," in num:
-        if re.fullmatch(r"\d{1,3}(?:,\d{3})+", num):
+        if re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3})+", num):
             return num.replace(",", "")
         return num.replace(",", ".")
     if num.count(".") > 1:
@@ -147,34 +147,45 @@ def to_price_minor(price_val: Any, expected_currency: str | None = None) -> int:
         raise ValueError(f"Невозможно преобразовать цену {price_val} в Decimal: {exc}") from exc
 
 
-def parse_price(val: Any) -> float:
-    """Safely extracts numeric float price from float, int, or currency string."""
+def extract_price_and_currency(val: Any) -> tuple[float, str | None]:
+    """Safely extracts `(price, currency_code)` from numbers or formatted currency strings."""
     if val is None or isinstance(val, bool):
-        return 0.0
-    if isinstance(val, (int, float)):
-        num = float(val)
-        return num if (math.isfinite(num) and num >= 0) else 0.0
+        return 0.0, None
+    if isinstance(val, (int, float, Decimal)):
+        try:
+            num = float(val)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0, None
+        return (num, None) if (math.isfinite(num) and num >= 0) else (0.0, None)
 
-    cleaned = _clean_price_string(str(val))
+    cleaned, currency = _parse_price_token_and_currency(str(val))
     if not cleaned:
-        return 0.0
+        return 0.0, None
     try:
         num = float(cleaned)
-        return num if (math.isfinite(num) and num >= 0) else 0.0
+        if math.isfinite(num) and num >= 0:
+            return num, currency
     except ValueError:
-        return 0.0
+        pass
+    return 0.0, None
 
 
-__all__ = ["parse_price", "to_price_minor"]
+def parse_price(val: Any) -> float:
+    """Safely extracts numeric float price from float, int, or currency string."""
+    num, _ = extract_price_and_currency(val)
+    return num
+
+
+__all__ = ["extract_price_and_currency", "parse_price", "to_price_minor"]
 
 
 
-def sum_review_prices_minor(reviews: list[Any]) -> int:
+def sum_review_prices_minor(reviews: list[Any], expected_currency: str | None = "RUB") -> int:
     total = 0
     for review in reviews:
         if isinstance(review, dict):
             try:
-                total += to_price_minor(review.get("price"), expected_currency="RUB")
+                total += to_price_minor(review.get("price"), expected_currency=expected_currency)
             except ValueError:
                 continue
     return total
