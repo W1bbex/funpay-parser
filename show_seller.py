@@ -112,20 +112,27 @@ def main() -> int:
 
     start_time = time.perf_counter()
     summary: SellerSummary | None = None
+    db_error: str | None = None
 
-    # 1. Если не передан явный .json-файл, сначала пробуем загрузить из SQLite
+    # 1. Если не передан явный .json-файл, сначала пробуем загрузить из SQLite (только чтение, без создания пустой БД)
     if not prefer_json and seller_id and seller_id.isascii() and seller_id.isdigit():
         try:
             numeric_id = int(seller_id)
-            with get_db() as conn:
+            with get_db(readonly=True) as conn:
                 summary = SellerSummary.from_db(conn, numeric_id)
-        except Exception:
+        except FileNotFoundError:
             summary = None
+        except Exception as exc:
+            db_error = str(exc)
+            summary = None
+
+    if db_error:
+        console.print(f"[bold yellow]⚠️ Ошибка чтения SQLite ({escape(db_error)}).[/bold yellow]")
 
     # 2. Загрузка из локального JSON отчета (прямой приоритет при .json-аргументе или фолбэк)
     if summary is None and report_file.exists():
         try:
-            with open(report_file, encoding="utf-8") as f:
+            with open(report_file, encoding="utf-8-sig") as f:
                 data = json.load(f)
             if isinstance(data, dict):
                 actual_id = data.get("seller_id")
@@ -145,9 +152,14 @@ def main() -> int:
     elapsed = time.perf_counter() - start_time
 
     if summary is None:
-        console.print(
-            f"[bold red]Файл отчета {escape(str(report_file))} не найден и продавец ID {escape(seller_id or 'Unknown')} отсутствует в БД![/bold red]"
-        )
+        if db_error:
+            console.print(
+                f"[bold red]Не удалось прочитать БД SQLite и файл отчета {escape(str(report_file))} не найден.[/bold red]"
+            )
+        else:
+            console.print(
+                f"[bold red]Файл отчета {escape(str(report_file))} не найден и продавец ID {escape(seller_id or 'Unknown')} отсутствует в БД![/bold red]"
+            )
         return 1
 
     safe_username = escape(str(summary.username))
@@ -156,10 +168,21 @@ def main() -> int:
     total_reviews = summary.total_reviews
     categories = summary.categories
     sales_categories = sum(cat.review_count > 0 for cat in categories)
-    review_label = {
-        "partial": "Отзывов (неполный сбор)",
-        "limited": "Отзывов (выборка по лимиту)",
-    }.get(summary.completeness_status, "Всего отзывов")
+    if summary.source == "sqlite" and not summary.has_reviews_snapshot:
+        review_label = "Отзывы (снимок отзывов не загружен)"
+        sales_categories_display = "нет данных (только профиль)"
+    else:
+        review_label = {
+            "partial": "Отзывов (неполный сбор)",
+            "limited": "Отзывов (выборка по лимиту)",
+            "failed": "Отзывов (ошибка сбора)",
+        }.get(summary.completeness_status, "Всего отзывов")
+        sales_categories_display = str(sales_categories)
+
+    if summary.currency != "RUB":
+        console.print(
+            f"[bold yellow]⚠️ Отчёт в валюте {escape(summary.currency)} (основная аналитика поддерживает RUB).[/bold yellow]"
+        )
 
     console.print(f"\n[bold {FP_BLUE}]✅ Данные загружены за {elapsed:.3f} сек![/bold {FP_BLUE}]")
 
@@ -167,7 +190,7 @@ def main() -> int:
     console.print(Panel(
         f"[{FP_BLUE}]Никнейм:[/{FP_BLUE}] [bold {FP_WHITE}]{safe_username}[/bold {FP_WHITE}] [{FP_BLUE}](ID: {summary.seller_id}){rating_str}[/{FP_BLUE}]\n"
         f"[{FP_BLUE}]{review_label}:[/{FP_BLUE}] [bold {FP_BLUE}]{total_reviews:,}[/bold {FP_BLUE}]\n"
-        f"[{FP_BLUE}]Категорий с продажами:[/{FP_BLUE}] [bold {FP_BLUE}]{sales_categories}[/bold {FP_BLUE}]\n"
+        f"[{FP_BLUE}]Категорий с продажами:[/{FP_BLUE}] [bold {FP_BLUE}]{sales_categories_display}[/bold {FP_BLUE}]\n"
         f"[{FP_BLUE}]Источник данных:[/{FP_BLUE}] [bold {'#28A745' if summary.source == 'sqlite' else FP_BLUE}]{'SQLite (analytics.sqlite3)' if summary.source == 'sqlite' else safe_report_name}[/]",
         title=f"[bold {FP_WHITE}]👤 Профиль: {safe_username}[/bold {FP_WHITE}]",
         border_style=FP_BLUE
@@ -183,8 +206,9 @@ def main() -> int:
     table.add_column("Сумма по отзывам", justify="right", style=f"bold {FP_BLUE}")
     table.add_column("Кандидатов лотов", justify="right", style=f"bold {FP_BLUE}")
 
+    cur_label = escape(summary.currency)
     for cat in categories:
-        table.add_row(escape(str(cat.name)), f"{cat.review_count:,}", f"{cat.total_rub:,.2f} RUB", str(cat.lot_count))
+        table.add_row(escape(str(cat.name)), f"{cat.review_count:,}", f"{cat.total_rub:,.2f} {cur_label}", str(cat.lot_count))
 
     console.print(table)
     if summary.profile_lot_counts:

@@ -281,3 +281,67 @@ def test_full_pipeline_labels_previous_report_after_run_without_output(tmp_path,
     assert "Отчет обновлен" not in rendered
     assert "999.00 RUB" in rendered
     assert report.stat().st_mtime_ns == before
+
+
+def test_tui_rejects_invalid_target_and_review_limit_and_marks_partial_banner(tmp_path, monkeypatch):
+    # Invalid target count must NOT start collection with 100
+    for bad_target in ("0", "-1", "2o"):
+        out = StringIO()
+        monkeypatch.setattr(tui_scraping, "console", Console(file=out, force_terminal=False, width=140))
+        monkeypatch.setattr(tui_scraping, "async_prompt", AsyncMock(return_value=bad_target))
+        monkeypatch.setattr(tui_scraping, "async_input", AsyncMock(return_value=""))
+        collect_mock = AsyncMock(side_effect=AssertionError("must not collect"))
+        parse_mock = AsyncMock(side_effect=AssertionError("must not parse"))
+        asyncio.run(tui_scraping.run_full_pipeline(tmp_path, collect_sellers=collect_mock, parse_market=parse_mock))
+        assert "Некорректное количество продавцов" in out.getvalue()
+
+    # Invalid review limit must NOT run unlimited scrape
+    for bad_limit in ("5o", "-3", "0"):
+        out = StringIO()
+        prompts = iter(["1804150", bad_limit])
+        monkeypatch.setattr(tui_scraping, "console", Console(file=out, force_terminal=False, width=140))
+        monkeypatch.setattr(
+            tui_scraping,
+            "async_prompt",
+            AsyncMock(side_effect=lambda *a, p=prompts, **kw: next(p)),
+        )
+        monkeypatch.setattr(tui_scraping, "async_input", AsyncMock(return_value=""))
+        monkeypatch.setattr(tui_scraping, "parse_profile", AsyncMock(side_effect=AssertionError("must not scrape")))
+        asyncio.run(tui_scraping.run_single_seller_parse(tmp_path))
+        assert "Некорректный лимит отзывов" in out.getvalue()
+
+    # Partial report labels status right in the panel
+    out = StringIO()
+    prompts = iter(["1804150", "все"])
+    monkeypatch.setattr(tui_scraping, "console", Console(file=out, force_terminal=False, width=140))
+    monkeypatch.setattr(tui_scraping, "async_prompt", AsyncMock(side_effect=lambda *a, **kw: next(prompts)))
+    monkeypatch.setattr(tui_scraping, "async_input", AsyncMock(return_value=""))
+    monkeypatch.setattr(tui_scraping, "load_proxies", lambda *a, **kw: [])
+    mock_session = AsyncMock()
+    mock_session.__aenter__.return_value = mock_session
+    monkeypatch.setattr(tui_scraping.requests, "AsyncSession", MagicMock(return_value=mock_session))
+    monkeypatch.setattr(
+        tui_scraping,
+        "parse_profile",
+        AsyncMock(return_value={"seller_id": "1804150", "username": "P", "total_reviews": 3, "status": "partial", "pagination_truncated": True, "categories": {}}),
+    )
+    asyncio.run(tui_scraping.run_single_seller_parse(tmp_path))
+    assert "неполный сбор" in out.getvalue()
+
+
+def test_market_report_handles_legacy_ids_empty_categories_and_foreign_currency(tmp_path, monkeypatch):
+    (tmp_path / "market_report_v2.json").write_text(json.dumps([
+        {"user_id": 888, "total_reviews": 1, "total_earned": 100.0, "categories": {"Old": {"count": 1, "earned": 100.0}}},
+        {"seller_id": 888, "collected_at": "2026-01-01T00:00:00Z", "categories": {"V2": {"reviews": [{"price": 100.0}]}}},
+        {"seller_id": 888, "collected_at": "2026-02-01T00:00:00Z", "categories": {"V2": {"reviews": [{"price": 200.0}]}}},
+        {"seller_id": 999, "total_reviews": 1, "total_earned": 700.0, "categories": {"Empty": {"reviews": []}}},
+        {"seller_id": 1000, "currency": "USD", "total_reviews": 1, "categories": {"Foreign": {"reviews": [{"price": 100.0}]}}},
+    ]), encoding="utf-8")
+    out = StringIO()
+    monkeypatch.setattr(market_report, "console", Console(file=out, width=160, color_system=None))
+    monkeypatch.setattr("builtins.input", lambda *_: "")
+    market_report.show_market_analytics(tmp_path)
+    rendered = out.getvalue()
+    assert "Полные выборки: 2 продавцов · 2 отзывов" in rendered
+    assert "Оцененный суммарный оборот: 900.00 RUB" in rendered
+    assert "Пропущено отчётов с неподдерживаемой валютой" in rendered

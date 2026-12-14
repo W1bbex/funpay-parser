@@ -320,3 +320,47 @@ def test_seller_card_marks_limited_json_and_sqlite(tmp_path, monkeypatch):
         monkeypatch.setattr("sys.argv", ["show_seller.py", argument])
         assert show_seller.main() == 0
         assert "Отзывов (выборка по лимиту)" in out.getvalue()
+
+
+def test_show_seller_does_not_create_db_reports_db_errors_and_labels_profile_only(tmp_path, monkeypatch):
+    missing_db = tmp_path / "absent.sqlite3"
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(missing_db))
+    monkeypatch.setattr(show_seller, "BASE_DIR", tmp_path)
+    out = StringIO()
+    monkeypatch.setattr(show_seller, "console", Console(file=out, width=120, color_system=None))
+    monkeypatch.setattr("sys.argv", ["show_seller.py", "123456"])
+    assert show_seller.main() == 1
+    assert not missing_db.exists()
+
+    # Corrupt SQLite file surfaces error rather than masquerading as missing seller
+    bad_db = tmp_path / "corrupt.sqlite3"
+    bad_db.write_bytes(b"not a sqlite database")
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(bad_db))
+    out.truncate(0)
+    out.seek(0)
+    assert show_seller.main() == 1
+    assert "Ошибка чтения SQLite" in out.getvalue()
+
+    # Profile-only seller without reviews snapshot clarifies missing review data
+    ok_db = tmp_path / "profile_only.sqlite3"
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(ok_db))
+    init_db()
+    with get_db() as conn:
+        conn.execute("INSERT INTO sellers (id, name, reviews_count) VALUES (777, 'OnlyProf', 12)")
+        conn.execute("INSERT INTO raw_snapshots (id, source_type, seller_id, parser_status) VALUES (1, 'profile', 777, 'success')")
+        conn.commit()
+    out.truncate(0)
+    out.seek(0)
+    monkeypatch.setattr("sys.argv", ["show_seller.py", "777"])
+    assert show_seller.main() == 0
+    rendered = out.getvalue()
+    assert "снимок отзывов не загружен" in rendered
+    assert "только профиль" in rendered
+
+    # Explicit total_reviews=0 is preserved by SellerSummary.from_dict
+    zero_summary = SellerSummary.from_dict({
+        "seller_id": 1,
+        "total_reviews": 0,
+        "categories": {"Keys": {"reviews": [{"price": 100}], "candidate_lots": []}},
+    })
+    assert zero_summary.total_reviews == 0

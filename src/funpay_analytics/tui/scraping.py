@@ -36,8 +36,16 @@ def _accepts_base_dir(fn: Callable[..., Any]) -> bool:
 def _count_queue_sellers_sync(queue_file: Path) -> int:
     if not queue_file.exists():
         return 0
-    with open(queue_file, encoding="utf-8") as f:
-        return len([line for line in f if line.strip() and not line.strip().startswith('#')])
+    with open(queue_file, encoding="utf-8-sig") as f:
+        count = 0
+        for line in f:
+            line_s = line.strip()
+            if not line_s or line_s.startswith("#"):
+                continue
+            uid = seller_id_key(line_s.split(":")[0].strip())
+            if uid is not None:
+                count += 1
+        return count
 
 
 def _report_revision(path: Path) -> tuple[int, int, int] | None:
@@ -85,12 +93,17 @@ async def run_full_pipeline(
                 console.print(f"\n[bold {FP_BLUE}]1. Сбор топа продавцов с RMTHub...[/bold {FP_BLUE}]")
                 target = await async_prompt(f"[{FP_WHITE}]Сколько топ-продавцов собрать с RMTHub?[/{FP_WHITE}]", default="100")
                 target_clean = target.strip()
-                if target_clean.isascii() and target_clean.isdigit():
-                    target_count = int(target_clean)
-                    if target_count <= 0:
-                        target_count = 100
-                else:
+                if not target_clean:
                     target_count = 100
+                elif target_clean.isascii() and target_clean.isdigit() and int(target_clean) > 0:
+                    target_count = int(target_clean)
+                else:
+                    console.print(
+                        f"\n[bold red]❌ Некорректное количество продавцов: '{escape(target_clean)}'. "
+                        "Введите положительное целое число.[/bold red]"
+                    )
+                    await async_input("\nНажмите Enter для возврата в меню...")
+                    return
 
                 pages = max(1, (target_count + 19) // 20)
                 console.print(f"[{FP_BLUE}]Стягиваем {pages} страниц с rmthub.com...[/{FP_BLUE}]")
@@ -150,7 +163,17 @@ async def run_single_seller_parse(base_dir: Path) -> None:
             default="все"
         )
         limit_clean = limit_raw.strip()
-        max_reviews = int(limit_clean) if (limit_clean.isascii() and limit_clean.isdigit()) else None
+        if not limit_clean or limit_clean.casefold() in ("все", "all"):
+            max_reviews = None
+        elif limit_clean.isascii() and limit_clean.isdigit() and int(limit_clean) > 0:
+            max_reviews = int(limit_clean)
+        else:
+            console.print(
+                f"\n[bold red]❌ Некорректный лимит отзывов: '{escape(limit_clean)}'. "
+                "Укажите 'все' или положительное целое число.[/bold red]"
+            )
+            await async_input("\nНажмите Enter для возврата в меню...")
+            return
 
         proxies = await asyncio.to_thread(load_proxies, base_dir)
         good_path = base_dir / "good_proxies.txt"
@@ -203,12 +226,24 @@ async def run_single_seller_parse(base_dir: Path) -> None:
         safe_username = escape(str(username))
         total_reviews = res.get("total_reviews", 0)
         categories = res.get("categories", {})
+        is_limited = bool(res.get("truncated_by_limit"))
+        is_partial = bool(res.get("pagination_truncated") or res.get("status") == "partial")
 
-        console.print(f"\n[bold {FP_BLUE}]✅ Успешно обработан за {elapsed:.2f} сек![/bold {FP_BLUE}]")
+        if is_partial:
+            status_banner = f"⚠️ Сбор завершен частично (неполная пагинация) за {elapsed:.2f} сек!"
+            reviews_label = "Собрано отзывов (неполный сбор):"
+        elif is_limited:
+            status_banner = f"⚠️ Выборка по лимиту завершена за {elapsed:.2f} сек!"
+            reviews_label = "Собрано отзывов (выборка по лимиту):"
+        else:
+            status_banner = f"✅ Успешно обработан за {elapsed:.2f} сек!"
+            reviews_label = "Всего отзывов:"
+
+        console.print(f"\n[bold {FP_BLUE}]{status_banner}[/bold {FP_BLUE}]")
 
         console.print(Panel(
             f"[{FP_BLUE}]Никнейм:[/{FP_BLUE}] [bold {FP_WHITE}]{safe_username}[/bold {FP_WHITE}] [{FP_BLUE}](ID: {user_id})[/{FP_BLUE}]\n"
-            f"[{FP_BLUE}]Всего отзывов:[/{FP_BLUE}] [bold {FP_BLUE}]{total_reviews:,}[/bold {FP_BLUE}]\n"
+            f"[{FP_BLUE}]{reviews_label}[/{FP_BLUE}] [bold {FP_BLUE}]{total_reviews:,}[/bold {FP_BLUE}]\n"
             f"[{FP_BLUE}]Скорость сбора:[/{FP_BLUE}] [bold {FP_WHITE}]{total_reviews / elapsed if elapsed > 0 else 0:.1f} отз/сек[/bold {FP_WHITE}]\n"
             f"[{FP_BLUE}]Категорий с продажами:[/{FP_BLUE}] [bold {FP_BLUE}]{len(categories)}[/bold {FP_BLUE}]",
             title=f"[bold {FP_WHITE}]👤 Профиль: {safe_username}[/bold {FP_WHITE}]",
@@ -234,8 +269,6 @@ async def run_single_seller_parse(base_dir: Path) -> None:
         console.print(table)
 
         reports_dir = base_dir / "reports_v2"
-        is_limited = bool(res.get("truncated_by_limit"))
-        is_partial = bool(res.get("pagination_truncated") or res.get("status") == "partial")
         if is_limited:
             limit_tag = res.get("max_reviews") if res.get("max_reviews") is not None else "limited"
             target_dir = reports_dir / "samples"
