@@ -130,6 +130,10 @@ def test_db_split_sql_statements_empty_env_and_pragma_cleanup(tmp_path, monkeypa
         conn.execute("SELECT 1")
     assert fallback_db.exists()
 
+    monkeypatch.setenv("FUNPAY_DB_PATH", "")
+    monkeypatch.setattr(db_mod, "DB_PATH", "")
+    assert db_mod.get_active_db_path() == db_mod.default_db_path
+
     mock_conn = MagicMock()
     mock_conn.execute.side_effect = RuntimeError("PRAGMA failure")
     monkeypatch.setattr(db_mod.sqlite3, "connect", lambda *a, **kw: mock_conn)

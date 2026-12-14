@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import secrets
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,21 @@ def save_raw_snapshot(
     return content_sha256, compressed_path_relative
 
 
+def _is_valid_gzip_with_sha(file_path: Path, expected_sha256: str) -> bool:
+    """Verifies that an existing .gz blob decompresses cleanly and matches expected SHA-256."""
+    hasher = hashlib.sha256()
+    try:
+        with gzip.open(file_path, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+        return hasher.hexdigest() == expected_sha256
+    except (OSError, EOFError, zlib.error):
+        return False
+
+
 def save_raw_snapshot_with_status(
     source_type: str,
     content: str | bytes | bytearray,
@@ -75,20 +91,25 @@ def save_raw_snapshot_with_status(
         compressed_path_relative = f"data/raw/{safe_source}/{file_name}"
 
     created_by_caller = False
-    if not file_path.exists():
+    needs_repair = file_path.exists() and not _is_valid_gzip_with_sha(file_path, content_sha256)
+    if not file_path.exists() or needs_repair:
         temp_path = file_path.with_name(f"{file_name}.tmp.{secrets.token_hex(4)}")
         try:
             with gzip.open(temp_path, "wb") as f:
                 f.write(content_bytes)
-            try:
-                os.link(temp_path, file_path)
-                created_by_caller = True
-            except FileExistsError:
+            if needs_repair:
+                os.replace(temp_path, file_path)
                 created_by_caller = False
-            except OSError:
-                if not file_path.exists():
-                    os.replace(temp_path, file_path)
+            else:
+                try:
+                    os.link(temp_path, file_path)
                     created_by_caller = True
+                except FileExistsError:
+                    created_by_caller = False
+                except OSError:
+                    if not file_path.exists():
+                        os.replace(temp_path, file_path)
+                        created_by_caller = True
         finally:
             if temp_path.exists():
                 try:

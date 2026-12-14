@@ -157,3 +157,27 @@ def test_migration_preserves_historical_prices_without_raw_snapshot(tmp_path, mo
     with db.get_db() as conn:
         prices = conn.execute("SELECT visible_price_minor FROM lot_snapshots ORDER BY id").fetchall()
     assert [r[0] for r in prices] == [10000, 20000]
+
+
+def test_init_db_works_inside_directory_with_brackets_and_readonly_skips_missing(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from funpay_analytics.storage import db
+
+    mig_bracket = tmp_path / "project [stable]" / "migrations"
+    mig_bracket.mkdir(parents=True)
+    for src in Path(db.MIGRATIONS_DIR).glob("*.sql"):
+        (mig_bracket / src.name).write_bytes(src.read_bytes())
+
+    db_file = tmp_path / "project [stable]" / "db.sqlite3"
+    monkeypatch.setattr(db, "MIGRATIONS_DIR", str(mig_bracket))
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(db_file))
+    db.init_db()
+    assert db_file.exists()
+
+    missing_db = tmp_path / "never_created.sqlite3"
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(missing_db))
+    with pytest.raises(FileNotFoundError):
+        with db.get_db(readonly=True):
+            pass
+    assert not missing_db.exists()

@@ -43,3 +43,19 @@ def test_raw_lake_path_traversal_sanitization():
     assert "evil_dir" in path_rel
     assert ".." not in path_rel
     assert path_rel.endswith(".badext.gz")
+
+
+def test_raw_lake_repairs_corrupted_gzip_on_resave(tmp_path, monkeypatch):
+    from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_snapshot_with_status
+
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path))
+    payload = b'{"hello": "world"}'
+    sha1, _, created1 = save_raw_snapshot_with_status("seller_snapshot_v2", payload, "json")
+    assert created1 is True
+    path = get_raw_snapshot_path("seller_snapshot_v2", payload, "json")
+    path.write_bytes(b"corrupt!")
+
+    sha2, _, created2 = save_raw_snapshot_with_status("seller_snapshot_v2", payload, "json")
+    assert sha2 == sha1
+    assert created2 is False
+    assert gzip.decompress(path.read_bytes()) == payload
