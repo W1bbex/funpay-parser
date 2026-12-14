@@ -441,3 +441,99 @@ def test_reviews_parser_realistic_funpay_html_fixture_end_to_end():
     assert tg_cat["reviews"][0]["date"] == "Вчера"
     assert tg_cat["reviews"][0]["text"] == "Все прошло хорошо"
 
+
+def test_lot_filter_strict_ids_currency_dedup_and_exact_category():
+    from bs4 import BeautifulSoup
+
+    from funpay_analytics.parser.lot_filter import extract_profile_lots, match_and_filter_lots
+
+    html = """
+    <div class="mb20">
+      <div class="mb20">
+        <div class="offer">
+          <div class="offer-list-title">GTA</div>
+          <a class="tc-item" href="/lots/offer?id=101"><div class="tc-desc">Exact GTA</div><div class="tc-price">100 ₽</div></a>
+          <a class="tc-item" href="/lots/offer?node_id=29"><div class="tc-desc">Fake Node</div><div class="tc-price">100 ₽</div></a>
+          <a class="tc-item" href="/lots/offer?id=20invalid"><div class="tc-desc">Bad ID</div><div class="tc-price">100 ₽</div></a>
+          <a class="tc-item" href="/lots/offer?id=0"><div class="tc-desc">Zero ID</div><div class="tc-price">100 ₽</div></a>
+          <a class="tc-item" href="/lots/offer?id=202"><div class="tc-desc">USD Lot</div><div class="tc-price">200 $</div></a>
+        </div>
+      </div>
+    </div>
+    """
+    lots = extract_profile_lots(BeautifulSoup(html, "html.parser"), "55")
+    assert [lot["id"] for lot in lots] == ["101"]
+
+    matched = match_and_filter_lots(
+        lots,
+        {
+            "GTA+": [{"price": 100.0, "date": "today"}],
+            "GTA": [{"price": 100.0, "date": "today"}],
+        },
+    )
+    assert [lot["id"] for lot in matched["GTA"]["candidate_lots"]] == ["101"]
+    assert matched["GTA+"]["candidate_lots"] == []
+
+
+def test_parse_profile_preserves_nbsp_decimal_rejects_foreign_currency_and_dedups_orders():
+    from funpayparsers.parsers.reviews_parser import ReviewsParser
+    from funpay_analytics.scraper.client import parse_profile
+
+    page1 = """
+    <html><body>
+      <span class="mr4">Seller</span>
+      <div class="reviews-list">
+        <div class="review-container">
+          <div class="review-item-user"><div class="media-user-name"><a href="https://funpay.com/users/1/">B1</a></div><img src="x"/></div>
+          <div class="review-item-date">Сегодня</div>
+          <div class="review-item-order"><a href="/orders/ORD1/">Заказ #ORD1</a></div>
+          <div class="review-item-text">One</div>
+          <div class="review-item-detail">Steam, 1\xa0200 ₽</div>
+        </div>
+        <div class="review-container">
+          <div class="review-item-user"><div class="media-user-name"><a href="https://funpay.com/users/2/">B2</a></div><img src="x"/></div>
+          <div class="review-item-date">Вчера</div>
+          <div class="review-item-text">Two</div>
+          <div class="review-item-detail">Steam, 150,50 ₽</div>
+        </div>
+        <input type="hidden" name="user_id" value="321">
+        <input type="hidden" name="continue" value="c2">
+      </div>
+    </body></html>
+    """
+    page2_dup = """
+    <div class="reviews-list">
+      <div class="review-container">
+        <div class="review-item-user"><div class="media-user-name"><a href="https://funpay.com/users/1/">B1</a></div><img src="x"/></div>
+        <div class="review-item-date">Сегодня</div>
+        <div class="review-item-order"><a href="/orders/ORD1/">Заказ #ORD1</a></div>
+        <div class="review-item-text">One</div>
+        <div class="review-item-detail">Steam, 1\xa0200 ₽</div>
+      </div>
+      <input type="hidden" name="user_id" value="321">
+    </div>
+    """
+    session = MockSession({"https://funpay.com/users/321/": MockResponse(page1)}, [MockResponse(page2_dup)])
+    with patch("funpay_analytics.scraper.client.asyncio.sleep", return_value=None):
+        res = asyncio.run(parse_profile(session, "321", reviews_parser_cls=ReviewsParser))
+    assert res is not None
+    # Empty new-orders page 2 after cursor counts as truncated, and ORD1 is deduplicated cleanly
+    assert res["status"] == "partial"
+    assert res["pagination_truncated"] is True
+    assert res["total_reviews"] == 2
+    prices = [r["price"] for r in res["categories"]["Steam"]["reviews"]]
+    assert prices == [1200.0, 150.5]
+
+    # Foreign currency review is rejected rather than saved as RUB
+    usd_html = page1.replace("1\xa0200 ₽", "200 $").replace('<input type="hidden" name="continue" value="c2">', "")
+    usd_session = MockSession({"https://funpay.com/users/321/": MockResponse(usd_html)}, [])
+    assert asyncio.run(parse_profile(usd_session, "321", reviews_parser_cls=ReviewsParser)) is None
+
+    # Mismatched seller ID on profile page or page 2 is rejected
+    wrong_session = MockSession({"https://funpay.com/users/999/": MockResponse(page1)}, [])
+    assert asyncio.run(parse_profile(wrong_session, "999", reviews_parser_cls=ReviewsParser)) is None
+    wrong_p2 = page2_dup.replace('value="321"', 'value="888"')
+    session_p2 = MockSession({"https://funpay.com/users/321/": MockResponse(page1)}, [MockResponse(wrong_p2)])
+    with patch("funpay_analytics.scraper.client.asyncio.sleep", return_value=None):
+        assert asyncio.run(parse_profile(session_p2, "321", reviews_parser_cls=ReviewsParser)) is None
+

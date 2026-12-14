@@ -10,12 +10,16 @@ from curl_cffi import requests
 from funpayparsers.parsers.reviews_parser import ReviewsParser as DefaultReviewsParser
 
 from funpay_analytics.core import (
+    extract_price_and_currency,
+    extract_user_id,
     get_sec_ch_ua,
     get_user_agent_for_browser,
     hide_proxy_credentials,
     logger,
     sanitize_proxy_secrets,
 )
+from funpay_analytics.core.money import _normalize_currency_token
+from funpay_analytics.core.seller_report import seller_id_key
 
 from funpay_analytics.parser.lot_filter import extract_profile_lots, match_and_filter_lots
 
@@ -84,6 +88,32 @@ def get_smart_delay(is_proxy: bool = False) -> float:
             return random.uniform(2.0, 4.0)
 
 
+def _extract_verified_batch_user_id(batch: Any) -> str | None:
+    raw_uid = getattr(batch, "user_id", None)
+    return seller_id_key(raw_uid)
+
+
+def _extract_review_price_and_currency(order_total: Any) -> tuple[float, str | None, bool]:
+    """Extracts `(price, currency, is_valid)` from a review `order_total` object."""
+    if order_total is None:
+        return 0.0, None, True
+    raw_source = getattr(order_total, "raw_source", None)
+    if isinstance(raw_source, str) and raw_source.strip():
+        price, currency = extract_price_and_currency(raw_source)
+        if currency is None and price == 0.0:
+            raw_stripped = raw_source.strip()
+            if not raw_stripped.startswith("0"):
+                return 0.0, None, False
+        return price, currency, True
+
+    char_attr = getattr(order_total, "character", None)
+    currency = _normalize_currency_token(char_attr) if isinstance(char_attr, str) else None
+    raw_val = getattr(order_total, "value", None)
+    if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        return float(raw_val), currency, True
+    return 0.0, currency, True
+
+
 async def fetch_seller_reviews(
     client: requests.AsyncSession,
     user_id: str,
@@ -103,33 +133,55 @@ async def fetch_seller_reviews(
     categories_reviews: dict[str, list[dict[str, Any]]] = {}
     pagination_truncated = False
     limit_truncated = False
+    seen_order_ids: set[str] = set()
+    currency_mismatch = False
+    expected_uid = seller_id_key(actual_user_id) or seller_id_key(user_id)
 
     def process_batch(batch_reviews: list[Any]) -> int:
-        nonlocal total_reviews, limit_truncated
+        nonlocal total_reviews, limit_truncated, currency_mismatch
         count = 0
         for review in batch_reviews:
             if max_reviews is not None and total_reviews >= max_reviews:
                 limit_truncated = True
                 break
+            raw_oid = getattr(review, "order_id", None)
+            oid = raw_oid.strip() if isinstance(raw_oid, str) and raw_oid.strip() else None
+            if oid is not None:
+                if oid in seen_order_ids:
+                    continue
+                seen_order_ids.add(oid)
+
             date = (review.date_text or "").strip()
             category = review.category_str or "Неизвестно"
-            price_val = float(review.order_total.value) if review.order_total else 0.0
+            price_val, review_currency, price_valid = _extract_review_price_and_currency(review.order_total)
+            if not price_valid or (review_currency is not None and review_currency != "RUB"):
+                logger.warning(
+                    f"[ID {user_id}] Неподдерживаемая валюта или некорректная цена в отзыве: "
+                    f"{getattr(review.order_total, 'raw_source', review.order_total)!r}"
+                )
+                currency_mismatch = True
+                return 0
 
             if category not in categories_reviews:
                 categories_reviews[category] = []
 
-            categories_reviews[category].append({
+            review_entry: dict[str, Any] = {
                 "price": price_val,
                 "rating": review.rating,
                 "text": review.text or "",
                 "reply": review.reply,
                 "date": date,
-            })
+            }
+            if oid is not None:
+                review_entry["order_id"] = oid
+            categories_reviews[category].append(review_entry)
             total_reviews += 1
             count += 1
         return count
 
     process_batch(initial_batch.reviews)
+    if currency_mismatch:
+        return None
     next_id = initial_batch.next_review_id
     page = 2
     seen_cursors: set[str] = set()
@@ -216,16 +268,25 @@ async def fetch_seller_reviews(
         except Exception as e:
             logger.error(f"[ID {user_id}] Ошибка разбора структуры отзывов на стр {page}: {e}")
             return None
+        next_batch_uid = _extract_verified_batch_user_id(next_batch)
+        if next_batch_uid is not None and expected_uid is not None and next_batch_uid != expected_uid:
+            logger.error(
+                f"[ID {user_id}] На стр {page} пагинации получен чужой профиль ID {next_batch_uid}."
+            )
+            return None
+
         added = process_batch(next_batch.reviews)
+        if currency_mismatch:
+            return None
 
         if page % 5 == 0 or (max_reviews is not None and total_reviews >= max_reviews):
             logger.info(f"[ID {user_id}] Собрано {total_reviews:,} отзывов (страница {page})...")
 
         if added == 0:
-            if next_batch.next_review_id and not (max_reviews is not None and total_reviews >= max_reviews):
+            if not (max_reviews is not None and total_reviews >= max_reviews):
                 logger.warning(
-                    f"[ID {user_id}] Страница {page} пагинации вернула 0 отзывов при наличии курсора "
-                    f"{next_batch.next_review_id!r}."
+                    f"[ID {user_id}] Страница {page} пагинации вернула 0 новых отзывов "
+                    f"(курсор={next_batch.next_review_id!r}); помечаем сбор неполным."
                 )
                 pagination_truncated = True
             break
@@ -313,6 +374,14 @@ async def parse_profile(
         return None
 
     soup = BeautifulSoup(html_text, "html.parser")
+    expected_uid = seller_id_key(user_id)
+    canonical_link = soup.find("link", rel="canonical")
+    if canonical_link and canonical_link.get("href"):
+        canonical_uid = seller_id_key(extract_user_id(str(canonical_link["href"])))
+        if canonical_uid is not None and expected_uid is not None and canonical_uid != expected_uid:
+            logger.error(f"[ID {user_id}] Несоответствие canonical ID профиля: получен {canonical_uid}.")
+            return None
+
     username_elem = soup.find("span", class_="mr4")
     if not username_elem:
         logger.error(f"[ID {user_id}] Ошибка парсинга: не удалось извлечь никнейм пользователя.")
@@ -325,7 +394,11 @@ async def parse_profile(
     except Exception as e:
         logger.error(f"[ID {user_id}] Ошибка разбора структуры профиля: {e}")
         return None
-    actual_user_id = str(batch.user_id) if batch.user_id else str(user_id)
+    batch_uid = _extract_verified_batch_user_id(batch)
+    if batch_uid is not None and expected_uid is not None and batch_uid != expected_uid:
+        logger.error(f"[ID {user_id}] Несоответствие ID продавца в ответе: получен {batch_uid}.")
+        return None
+    actual_user_id = batch_uid or expected_uid or str(user_id)
 
     truncation_meta: dict[str, bool] = {}
     review_res = await fetch_seller_reviews(

@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlparse
 
 from bs4 import BeautifulSoup
 
-from funpay_analytics.core import logger, parse_price
+from funpay_analytics.core import extract_price_and_currency, logger
 
 
 def get_review_interval(price: float) -> tuple[Decimal, Decimal] | None:
@@ -47,17 +47,24 @@ def is_candidate(lot_price: float, lower: Decimal, upper: Decimal) -> bool:
     return (lp * q_min) < upper
 
 
+def parse_lot_price_with_currency(price_div: Any) -> tuple[float, str | None]:
+    """Extracts `(price, currency_code)` from a lot price element."""
+    if not price_div:
+        return 0.0, None
+    text = getattr(price_div, "text", str(price_div))
+    return extract_price_and_currency(text)
+
+
 def parse_lot_price(price_div: Any) -> float:
     """Extracts numeric price from lot price element."""
-    if not price_div:
-        return 0.0
-    text = getattr(price_div, "text", str(price_div))
-    return parse_price(text)
+    price, _ = parse_lot_price_with_currency(price_div)
+    return price
 
 
 def extract_profile_lots(soup: BeautifulSoup, user_id: str) -> list[dict[str, Any]]:
     """Extracts active seller lots from profile HTML soup."""
     active_lots: list[dict[str, Any]] = []
+    seen_lot_ids: set[str] = set()
     for mb20 in soup.find_all("div", class_="mb20"):
         for offer in mb20.find_all("div", class_="offer"):
             title_div = offer.find("div", class_="offer-list-title")
@@ -69,21 +76,28 @@ def extract_profile_lots(soup: BeautifulSoup, user_id: str) -> list[dict[str, An
                 href = str(a.get("href") or "")
                 parsed_url = urlparse(href)
                 qs = parse_qs(parsed_url.query)
-                lot_id = qs.get("id", [""])[0]
-                if not lot_id.isdigit():
-                    m = re.search(r"id=(\d+)", href)
-                    lot_id = m.group(1) if m else ""
-
-                if not lot_id:
-                    logger.warning(f"[ID {user_id}] Пропущен лот без ID (href: {href})")
+                id_values = qs.get("id", [])
+                raw_id = id_values[0].strip() if id_values else ""
+                if not (raw_id.isascii() and raw_id.isdigit() and int(raw_id) > 0):
+                    logger.warning(f"[ID {user_id}] Пропущен лот без корректного ID (href: {href})")
+                    continue
+                lot_id = str(int(raw_id))
+                if lot_id in seen_lot_ids:
                     continue
 
                 price_div = a.find("div", class_="tc-price")
-                price = parse_lot_price(price_div)
+                price, currency = parse_lot_price_with_currency(price_div)
+                if currency is not None and currency != "RUB":
+                    logger.warning(
+                        f"[ID {user_id}] Пропущен лот с неподдерживаемой валютой {currency} (ID: {lot_id})"
+                    )
+                    continue
 
                 if price <= 0:
                     logger.warning(f"[ID {user_id}] Пропущен лот с некорректной ценой (ID: {lot_id})")
                     continue
+
+                seen_lot_ids.add(lot_id)
 
                 title_elem = a.find("div", class_="tc-desc")
                 title = title_elem.text.strip() if title_elem else "Лот"
@@ -118,16 +132,40 @@ def match_and_filter_lots(all_active_lots: list[dict[str, Any]], categories_revi
     def normalize_cat(c: str) -> str:
         return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", "", c)).casefold().strip()
 
+    def fold_cat(c: str) -> str:
+        return re.sub(r"\s+", " ", c).casefold().strip()
+
     for lot in all_active_lots:
-        sec_norm = normalize_cat(lot["section"])
+        sec_raw = lot["section"]
+        sec_fold = fold_cat(sec_raw)
+        exact_matches = [rc for rc in known_review_categories if fold_cat(rc) == sec_fold and sec_fold]
+        if exact_matches:
+            matched_cat = exact_matches[0]
+            categories[matched_cat]["candidate_lots"].append(lot)
+            continue
+
+        punct_matches = [
+            rc
+            for rc in known_review_categories
+            if fold_cat(rc)
+            and normalize_cat(rc)
+            and re.search(
+                rf"(?:^|[\s,;/|()\-:]){re.escape(fold_cat(rc))}(?:$|[\s,;/|()\-:])",
+                sec_fold,
+            )
+        ]
+        if punct_matches:
+            matched_cat = max(punct_matches, key=len)
+            categories[matched_cat]["candidate_lots"].append(lot)
+            continue
+
+        sec_norm = normalize_cat(sec_raw)
         matches = []
         for rc in known_review_categories:
             norm_rc = normalize_cat(rc)
             if norm_rc:
                 if re.search(rf"(?<!\w){re.escape(norm_rc)}(?!\w)", sec_norm):
                     matches.append(rc)
-            elif rc.strip() and rc.strip().casefold() == lot["section"].strip().casefold():
-                matches.append(rc)
 
         if matches:
             matched_cat = max(matches, key=len)

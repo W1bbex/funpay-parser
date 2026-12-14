@@ -2,9 +2,12 @@ from typing import Any
 
 
 def report_completeness(payload: dict[str, Any]) -> str:
-    if payload.get("pagination_truncated") or payload.get("status") == "partial":
+    status = str(payload.get("status") or "").strip().lower()
+    if status in ("failed", "error"):
+        return "failed"
+    if payload.get("pagination_truncated") or status == "partial":
         return "partial"
-    if payload.get("truncated_by_limit"):
+    if payload.get("truncated_by_limit") or status == "limited":
         return "limited"
     return "complete"
 
