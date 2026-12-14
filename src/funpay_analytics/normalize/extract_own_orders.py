@@ -15,33 +15,75 @@ from funpay_analytics.storage.raw_lake import (
 )
 
 
+_MAX_SQLITE_INT = (1 << 63) - 1
+
+
+def _decode_html_bytes(raw_bytes: bytes, declared_charset: str | None = None) -> str:
+    """Decodes HTML bytes honoring MIME or HTML meta charset declarations."""
+    charset = declared_charset.strip().strip('"\'') if declared_charset else None
+    if not charset:
+        if raw_bytes.startswith(b"\xef\xbb\xbf"):
+            charset = "utf-8-sig"
+        elif raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+            charset = "utf-16"
+        else:
+            head_ascii = raw_bytes[:4096].decode("ascii", errors="ignore")
+            meta_match = re.search(
+                r'<meta[^>]+charset\s*=\s*["\']?\s*([a-zA-Z0-9._-]+)',
+                head_ascii,
+                re.IGNORECASE,
+            )
+            if meta_match:
+                charset = meta_match.group(1)
+
+    if charset:
+        try:
+            return raw_bytes.decode(charset, errors="strict")
+        except (LookupError, UnicodeDecodeError) as exc:
+            raise ValueError(f"Не удалось декодировать HTML с кодировкой {charset!r}: {exc}") from exc
+
+    try:
+        return raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"HTML не является корректным UTF-8 и не содержит объявления charset: {exc}") from exc
+
+
 def _extract_mhtml_html(file_path):
     with open(file_path, 'rb') as f:
         file_bytes = f.read()
 
     msg = email.message_from_bytes(file_bytes, policy=email.policy.default)
 
-    html_part = None
+    start_param = msg.get_param("start")
+    start_cid = start_param.strip().strip("<>") if isinstance(start_param, str) else None
+
+    html_parts: list[tuple[str | None, str]] = []
     for part in msg.walk():
         if part.get_content_type() == 'text/html':
             payload = part.get_payload(decode=True)
             if isinstance(payload, (bytes, bytearray)):
                 raw_bytes = bytes(payload)
-                charset = part.get_content_charset() or 'utf-8'
-                try:
-                    html_part = raw_bytes.decode(charset)
-                except (LookupError, UnicodeDecodeError):
-                    html_part = raw_bytes.decode('utf-8', errors='replace')
-                break
+                charset = part.get_content_charset()
+                decoded_part = _decode_html_bytes(raw_bytes, charset)
+                cid_raw = part.get("Content-ID")
+                cid = cid_raw.strip().strip("<>") if isinstance(cid_raw, str) else None
+                html_parts.append((cid, decoded_part))
+
+    html_part = None
+    if html_parts:
+        if start_cid:
+            for cid, decoded_part in html_parts:
+                if cid == start_cid:
+                    html_part = decoded_part
+                    break
+        if html_part is None:
+            html_part = html_parts[0][1]
 
     if not html_part:
         # Fallback: support plain .html files
-        try:
-            decoded = file_bytes.decode('utf-8', errors='replace')
-            if '<a class="tc-item"' in decoded or '<html' in decoded.lower():
-                html_part = decoded
-        except Exception:
-            pass
+        decoded = _decode_html_bytes(file_bytes)
+        if '<a class="tc-item"' in decoded or '<html' in decoded.lower():
+            html_part = decoded
 
     if not html_part:
         raise ValueError("В MHTML не найдена HTML часть")
@@ -103,9 +145,11 @@ def extract_orders(soup):
         order_div = item.find("div", class_="tc-order")
         order_id = None
         if order_div:
-            match = re.search(r'#([A-Z0-9]+)', order_div.text)
+            match = re.search(r'#([^\s<>()\[\],;]+)', order_div.text)
             if match:
-                order_id = match.group(1)
+                candidate_id = match.group(1)
+                if re.fullmatch(r'[A-Za-z0-9]+', candidate_id):
+                    order_id = candidate_id
 
         # Парсим реальную цену продавца через Decimal с поддержкой валют и разделителей
         price_div = item.find("div", class_="tc-seller-sum")
@@ -113,7 +157,12 @@ def extract_orders(soup):
         currency = None
         currency_error = None
         if price_div:
-            raw_text = price_div.text.replace('\xa0', ' ').strip()
+            active_parts = [
+                str(txt)
+                for txt in price_div.strings
+                if not txt.find_parent(["s", "del", "strike"])
+            ]
+            raw_text = " ".join(" ".join(active_parts).replace('\xa0', ' ').split()).strip()
             currency, currency_error = _detect_currency(raw_text)
             try:
                 real_price_minor = to_price_minor(raw_text)
@@ -144,7 +193,10 @@ def extract_orders(soup):
 
 def validate_orders(orders):
     errors = []
-    valid = []
+    valid: list[dict] = []
+    seen_orders: dict[str, tuple[int, dict]] = {}
+    conflicted_ids: set[str] = set()
+    revoked_positions: set[int] = set()
     for idx, o in enumerate(orders):
         has_any_order_signal = any(
             [
@@ -174,10 +226,31 @@ def validate_orders(orders):
             errors.append(f"Заказ #{o.get('order_id', idx)}: отсутствуют обязательные поля {missing}")
         elif 'currency' in o and not o.get('currency'):
             errors.append(f"Заказ #{o.get('order_id', idx)}: ошибка валюты (валюта не определена)")
+        elif int(o['seller_total_minor']) > _MAX_SQLITE_INT:
+            errors.append(f"Заказ #{o.get('order_id', idx)}: сумма выходит за пределы 64-битного целого SQLite")
         else:
+            oid = str(o['order_id'])
+            sig = (title_raw, int(o['seller_total_minor']), o.get('currency'), o.get('category_text'))
+            if oid in conflicted_ids:
+                errors.append(f"Заказ #{oid}: конфликт дублирующегося ID заказа")
+                continue
+            if oid in seen_orders:
+                prev_pos, prev_o = seen_orders[oid]
+                prev_sig = (
+                    (prev_o.get('title_raw') or '').strip(),
+                    int(prev_o['seller_total_minor']),
+                    prev_o.get('currency'),
+                    prev_o.get('category_text'),
+                )
+                if prev_sig != sig:
+                    conflicted_ids.add(oid)
+                    revoked_positions.add(prev_pos)
+                    errors.append(f"Заказ #{oid}: конфликт дублирующегося ID заказа с разными данными")
+                continue
+            seen_orders[oid] = (len(valid), o)
             valid.append(o)
 
-    return valid, errors
+    return [o for idx_v, o in enumerate(valid) if idx_v not in revoked_positions], errors
 
 def _has_db_own_orders_reference(content_sha256: str, *, db_opened: bool) -> bool:
     try:
@@ -312,11 +385,21 @@ def main():
 
     try:
         result = import_orders_with_details(args.path, allow_partial=args.allow_partial)
-        print(result.message())
+        msg = result.message()
+        try:
+            print(msg)
+        except UnicodeEncodeError:
+            enc = sys.stdout.encoding or "ascii"
+            print(msg.encode(enc, errors="replace").decode(enc, errors="replace"))
         if result.errors and result.accepted == 0:
             sys.exit(1)
     except Exception as e:
-        print(f"Критическая ошибка импорта: {e}")
+        err_msg = f"Критическая ошибка импорта: {e}"
+        try:
+            print(err_msg)
+        except UnicodeEncodeError:
+            enc = sys.stdout.encoding or "ascii"
+            print(err_msg.encode(enc, errors="replace").decode(enc, errors="replace"))
         sys.exit(1)
 
 if __name__ == '__main__':

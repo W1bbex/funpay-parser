@@ -153,3 +153,37 @@ def test_cli_distinguishes_all_rejected_orders_from_empty_file(tmp_path, monkeyp
     capture.write_text("<html></html>", encoding="utf-8")
     cli.main()
     assert "В файле нет заказов." in capsys.readouterr().out
+
+
+def test_cli_import_own_orders_survives_ascii_stdout_encoding(tmp_path, monkeypatch):
+    from funpay_analytics.storage.db import get_db, init_db
+
+    db_file = tmp_path / "ascii_cli.sqlite3"
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(db_file))
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(db_module, "DB_PATH", str(db_file))
+    init_db()
+
+    html_file = tmp_path / "ord.html"
+    html_file.write_text(
+        '<a class="tc-item"><div class="tc-order">#ASC1</div>'
+        '<div class="order-desc"><div>Товар</div><div>Steam</div></div>'
+        '<div class="tc-price tc-seller-sum">16.00 ₽</div></a>',
+        encoding="utf-8",
+    )
+
+    class AsciiOut:
+        encoding = "ascii"
+
+        def write(self, text):
+            text.encode("ascii")
+            return len(text)
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr("sys.stdout", AsciiOut())
+    monkeypatch.setattr("sys.argv", ["funpay-analytics", "import-own-orders", "--html", str(html_file)])
+    cli.main()
+    with get_db() as conn:
+        assert conn.execute("SELECT seller_total_minor FROM own_orders WHERE order_id='ASC1'").fetchone()[0] == 1600

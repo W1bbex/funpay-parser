@@ -15,6 +15,16 @@ def _configure_stdio_utf8() -> None:
                     pass
 
 
+def _safe_print(text: str, *, file=None) -> None:
+    target = sys.stdout if file is None else file
+    try:
+        print(text, file=target)
+    except UnicodeEncodeError:
+        enc = getattr(target, "encoding", None) or "ascii"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, file=target)
+
+
 def main() -> None:
     _configure_stdio_utf8()
     parser = argparse.ArgumentParser(description="FunPay Analytics MVP CLI")
@@ -52,29 +62,29 @@ def main() -> None:
             from funpay_analytics.storage.db import init_db
 
             init_db()
-            print("База данных успешно инициализирована.")
+            _safe_print("База данных успешно инициализирована.")
         except Exception as e:
-            print(f"Ошибка инициализации базы данных: {e}", file=sys.stderr)
+            _safe_print(f"Ошибка инициализации базы данных: {e}", file=sys.stderr)
             sys.exit(1)
     elif args.command == "import-own-orders":
         try:
             import funpay_analytics.normalize.extract_own_orders as extractor
 
             result = extractor.import_orders_with_details(args.html, allow_partial=args.allow_partial)
-            print(result.message())
+            _safe_print(result.message())
             if result.errors and result.accepted == 0:
                 sys.exit(1)
         except Exception as e:
-            print(f"Ошибка импорта: {e}", file=sys.stderr)
+            _safe_print(f"Ошибка импорта: {e}", file=sys.stderr)
             sys.exit(1)
     elif args.command == "import-seller-json":
         try:
             import funpay_analytics.harvest.json_importer as json_importer
 
             snapshot_id = json_importer.import_seller_json(args.file)
-            print(f"Успешно импортирован snapshot ID {snapshot_id}")
+            _safe_print(f"Успешно импортирован snapshot ID {snapshot_id}")
         except Exception as e:
-            print(f"Ошибка импорта JSON: {e}", file=sys.stderr)
+            _safe_print(f"Ошибка импорта JSON: {e}", file=sys.stderr)
             sys.exit(1)
     elif args.command == "import-profile":
         try:
@@ -86,9 +96,9 @@ def main() -> None:
                 )
             else:
                 seller_id, lots_count = profile_harvester.import_profile_from_file(args.html)
-            print(f"Успешно импортирован профиль продавца {seller_id}, обновлено {lots_count} лотов.")
+            _safe_print(f"Успешно импортирован профиль продавца {seller_id}, обновлено {lots_count} лотов.")
         except Exception as e:
-            print(f"Ошибка импорта профиля: {e}", file=sys.stderr)
+            _safe_print(f"Ошибка импорта профиля: {e}", file=sys.stderr)
             sys.exit(1)
     else:
         parser.print_help()

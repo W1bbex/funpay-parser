@@ -250,3 +250,64 @@ def test_price_minor_and_parse_price_units_and_formats():
     # Normal prices
     assert to_price_minor("250.00 ₽") == 25000
     assert parse_price("250.00 ₽") == 250.0
+    # Leading-zero decimal vs comma ambiguity must agree cleanly
+    assert to_price_minor("0,100 ₽") == 10
+    assert to_price_minor("0.100 ₽") == 10
+
+
+def test_extract_and_validate_orders_alnum_ids_conflicts_strike_overflow_and_mhtml_start(tmp_path):
+    from funpay_analytics.normalize.extract_own_orders import import_orders_with_details
+    from funpay_analytics.storage.db import get_db, init_db
+
+    init_db()
+
+    # 1. MHTML multipart/related start="<main>" picks root HTML rather than first helper HTML
+    mhtml = (
+        'MIME-Version: 1.0\r\n'
+        'Content-Type: multipart/related; boundary="B1"; start="<main>"\r\n\r\n'
+        '--B1\r\nContent-Type: text/html; charset="utf-8"\r\nContent-ID: <aux>\r\n\r\n'
+        '<html><body>helper</body></html>\r\n'
+        '--B1\r\nContent-Type: text/html; charset="utf-8"\r\nContent-ID: <main>\r\n\r\n'
+        '<a class="tc-item"><div class="tc-order">#TEST</div>'
+        '<div class="order-desc"><div>Item1</div><div>Cat</div></div>'
+        '<div class="tc-price tc-seller-sum"><s>200</s> 107.00 ₽</div></a>'
+        '<a class="tc-item"><div class="tc-order">#TESTa</div>'
+        '<div class="order-desc"><div>Item2</div><div>Cat</div></div>'
+        '<div class="tc-price tc-seller-sum">17.00 ₽</div></a>\r\n'
+        '--B1--\r\n'
+    ).encode()
+    mhtml_path = tmp_path / "root_start.mhtml"
+    mhtml_path.write_bytes(mhtml)
+    res = import_orders_with_details(str(mhtml_path))
+    assert res.accepted == 2
+    assert res.errors == ()
+    with get_db() as conn:
+        rows = dict(conn.execute("SELECT order_id, seller_total_minor FROM own_orders").fetchall())
+    assert rows["TEST"] == 10700
+    assert rows["TESTa"] == 1700
+
+    # 2. Conflicting duplicate IDs and SQLite INT64 overflow are rejected cleanly
+    conflict_html = (
+        '<html><head><meta charset="windows-1251"></head><body>'
+        '<a class="tc-item"><div class="tc-order">#DUP1</div>'
+        '<div class="order-desc"><div>Товар</div><div>Steam</div></div>'
+        '<div class="tc-price tc-seller-sum">100.00 руб.</div></a>'
+        '<a class="tc-item"><div class="tc-order">#DUP1</div>'
+        '<div class="order-desc"><div>Товар</div><div>Steam</div></div>'
+        '<div class="tc-price tc-seller-sum">200.00 руб.</div></a>'
+        '<a class="tc-item"><div class="tc-order">#BIG1</div>'
+        '<div class="order-desc"><div>Товар</div><div>Steam</div></div>'
+        '<div class="tc-price tc-seller-sum">999999999999999999.00 руб.</div></a>'
+        '<a class="tc-item"><div class="tc-order">#OKWIN</div>'
+        '<div class="order-desc"><div>Товар</div><div>Steam</div></div>'
+        '<div class="tc-price tc-seller-sum">55.00 руб.</div></a>'
+        '</body></html>'
+    ).encode("windows-1251")
+    cp1251_path = tmp_path / "cp1251.html"
+    cp1251_path.write_bytes(conflict_html)
+    res2 = import_orders_with_details(str(cp1251_path), allow_partial=True)
+    assert res2.accepted == 1
+    assert len(res2.errors) >= 2
+    with get_db() as conn:
+        row = conn.execute("SELECT title_raw FROM own_orders WHERE order_id='OKWIN'").fetchone()
+    assert row is not None and row[0] == "Товар"
