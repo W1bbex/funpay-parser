@@ -60,6 +60,54 @@ def _write_json_locked(
         return bool(atomic_write_json(target_path, data))
 
 
+def _write_worker_report_sync(
+    reports_dir: str,
+    user_id: str,
+    res: dict[str, Any],
+    library: dict[str, Any],
+    atomic_writer: Any,
+    cancel_event: threading.Event | None = None,
+    io_tracker: tuple[threading.Condition, list[int]] | None = None,
+) -> tuple[str, bool, bool]:
+    """Resolves destination and atomically writes a worker report under per-seller lock."""
+    canonical_path = os.path.join(reports_dir, f"seller_{user_id}.json")
+    file_lock = _get_library_write_lock(canonical_path)
+    if io_tracker is not None:
+        cond, active_ref = io_tracker
+        with cond:
+            active_ref[0] += 1
+    try:
+        with file_lock:
+            if cancel_event is not None and cancel_event.is_set():
+                return canonical_path, True, False
+            report_path, is_canonical_target = _resolve_worker_report_path(
+                reports_dir, user_id, res, library
+            )
+            os.makedirs(os.path.dirname(report_path), exist_ok=True)
+            if cancel_event is not None and cancel_event.is_set():
+                return report_path, is_canonical_target, False
+            written = bool(atomic_writer(report_path, res))
+            return report_path, is_canonical_target, written
+    finally:
+        if io_tracker is not None:
+            cond, active_ref = io_tracker
+            with cond:
+                active_ref[0] -= 1
+                if active_ref[0] <= 0:
+                    cond.notify_all()
+
+
+def _wait_for_worker_io(io_tracker: tuple[threading.Condition, list[int]], timeout: float = 10.0) -> None:
+    cond, active_ref = io_tracker
+    deadline = time.monotonic() + timeout
+    with cond:
+        while active_ref[0] > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            cond.wait(timeout=remaining)
+
+
 def _resolve_base_dir(base_dir: str | Path | None = None) -> str:
     return str(resolve_base_dir(base_dir))
 
@@ -86,6 +134,8 @@ async def parse_worker(
     session_cls: Any = None,
     atomic_writer: Any = None,
     sleep_fn: Any = None,
+    cancel_event: threading.Event | None = None,
+    io_tracker: tuple[threading.Condition, list[int]] | None = None,
 ) -> None:
     """Async worker processing sellers from the queue with retry tracking and atomic storage.
 
@@ -145,6 +195,7 @@ async def parse_worker(
                     )
                     library[user_id] = {"status": "not_found", "error": "not_found_404"}
                     stats["not_found_count"] = stats.get("not_found_count", 0) + 1
+                    consecutive_errors = 0
                     not_found = True
                     res = None
                 except Exception as e:
@@ -162,11 +213,16 @@ async def parse_worker(
                     logger.info(f"[ID {user_id}] ⚡ Скорость: {rps:.1f} о/с (Всего: {elapsed:.1f} с)")
 
                     reports_dir = os.path.join(effective_base_dir, "reports_v2")
-                    report_path, is_canonical_target = await asyncio.to_thread(
-                        _resolve_worker_report_path, reports_dir, user_id, res, library
+                    report_path, is_canonical_target, written = await asyncio.to_thread(
+                        _write_worker_report_sync,
+                        reports_dir,
+                        user_id,
+                        res,
+                        library,
+                        atomic_writer,
+                        cancel_event,
+                        io_tracker,
                     )
-                    await asyncio.to_thread(os.makedirs, os.path.dirname(report_path), exist_ok=True)
-                    written = bool(await asyncio.to_thread(atomic_writer, report_path, res))
                     if written:
                         is_partial = bool(res.get("pagination_truncated") or res.get("status") == "partial")
                         if is_canonical_target:
@@ -177,6 +233,8 @@ async def parse_worker(
                             if res.get("truncated_by_limit"):
                                 lib_entry["truncated_by_limit"] = True
                             library[user_id] = lib_entry
+                        if is_partial:
+                            stats["partial_count"] = stats.get("partial_count", 0) + 1
                         consecutive_errors = 0
                         stats["parsed_count"] = stats.get("parsed_count", 0) + 1
                         stats["total_reviews"] = stats.get("total_reviews", 0) + reviews
@@ -250,10 +308,12 @@ async def background_library_saver(
 
 
 def _read_seller_report(report_path: Path, uid: str) -> dict[str, Any]:
-    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    payload = json.loads(report_path.read_text(encoding="utf-8-sig"))
     expected_id = seller_id_key(uid)
     if expected_id is None or not isinstance(payload, dict) or seller_id_key(payload.get("seller_id")) != expected_id:
         raise ValueError(f"В отчёте {report_path.name} ожидался ID продавца {uid}")
+    if report_completeness(payload) == "failed":
+        raise ValueError(f"Отчёт {report_path.name} имеет статус ошибки")
     if not isinstance(payload.get("categories"), dict):
         raise ValueError(f"В отчёте {report_path.name} отсутствует объект categories")
     total_reviews = payload.get("total_reviews")
@@ -285,9 +345,6 @@ def _resolve_worker_report_path(
         return canonical_path, True
 
     existing_full = _has_complete_seller_report(reports_dir, user_id)
-    if not os.path.isfile(canonical_path):
-        entry = library.get(user_id, {})
-        existing_full = entry.get("status") == "completed" and not entry.get("truncated_by_limit")
 
     if existing_full:
         subdir = "samples" if is_limited else "partial"
@@ -298,36 +355,67 @@ def _resolve_worker_report_path(
 
 def _load_and_dedup_queue_sync(queue_path: str) -> tuple[list[dict[str, Any]], bool]:
     all_sellers_dict: dict[str, int] = {}
-    with open(queue_path, encoding="utf-8") as f:
+    non_empty_lines = 0
+    invalid_lines = 0
+    with open(queue_path, encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
-            if not line:
+            if not line or line.startswith("#"):
                 continue
+            non_empty_lines += 1
             parts = line.split(":")
             uid = seller_id_key(parts[0].strip())
             if uid is None:
+                invalid_lines += 1
                 continue
             c_raw = parts[1].strip() if len(parts) > 1 else ""
             count = int(c_raw) if (c_raw.isascii() and c_raw.isdigit()) else 0
             all_sellers_dict[uid] = count
+
+    if invalid_lines > 0:
+        logger.warning(f"В очереди {queue_path} пропущено {invalid_lines} некорректных строк.")
+
+    if non_empty_lines > 0 and not all_sellers_dict:
+        logger.error(f"Файл очереди {queue_path} не содержит ни одного валидного ID продавца и не будет перезаписан.")
+        return [], False
 
     all_sellers = [{"uid": u, "count": c} for u, c in all_sellers_dict.items()]
     write_ok = atomic_write_lines(queue_path, [f"{s['uid']}:{s['count']}" for s in all_sellers])
     return all_sellers, write_ok
 
 
+def _next_backup_path(base_path: str) -> str:
+    candidate = f"{base_path}.bak"
+    if not os.path.exists(candidate):
+        return candidate
+    idx = 1
+    while os.path.exists(f"{base_path}.bak.{idx}"):
+        idx += 1
+    return f"{base_path}.bak.{idx}"
+
+
 def _load_library_sync(library_path: str) -> tuple[dict[str, Any], bool]:
     if not os.path.exists(library_path):
         return {}, True
     try:
-        with open(library_path, encoding="utf-8") as f:
+        with open(library_path, encoding="utf-8-sig") as f:
             loaded = json.load(f)
             if not isinstance(loaded, dict):
                 raise ValueError(f"Ожидается словарь (dict), получен {type(loaded).__name__}")
-            return loaded, True
+            sanitized: dict[str, Any] = {}
+            bad_entries = 0
+            for k, v in loaded.items():
+                if isinstance(v, dict):
+                    sanitized[str(k)] = v
+                else:
+                    bad_entries += 1
+            if bad_entries:
+                logger.warning(f"В {library_path} проигнорировано {bad_entries} поврежденных записей.")
+            return sanitized, True
     except json.decoder.JSONDecodeError as e:
-        logger.error(f"Ошибка загрузки library_v2.json: {e}. Создается бэкап и начинается новая база.")
-        os.replace(library_path, library_path + ".bak")
+        backup_path = _next_backup_path(library_path)
+        logger.error(f"Ошибка загрузки library_v2.json: {e}. Создается бэкап {backup_path} и начинается новая база.")
+        os.replace(library_path, backup_path)
         return {}, True
     except Exception as e:
         logger.error(f"Не удалось безопасно прочитать {library_path}: {e}. Операция остановлена во избежание потери данных.")
@@ -388,6 +476,9 @@ async def mass_parse(
         proxy_loader = load_proxies
 
     all_sellers, queue_saved = await asyncio.to_thread(_load_and_dedup_queue_sync, queue_path)
+    if not all_sellers and not queue_saved:
+        stats["invalid_queue"] = True
+        return None
     if not queue_saved:
         logger.warning(f"Не удалось перезаписать дедуплицированный {queue_path}.")
 
@@ -395,7 +486,9 @@ async def mass_parse(
     reports_dir = os.path.join(effective_base_dir, "reports_v2")
 
     def _should_skip_seller(uid: str) -> bool:
-        entry = library.get(uid, {})
+        entry = library.get(uid)
+        if not isinstance(entry, dict):
+            return False
         status = entry.get("status")
         if status == "not_found":
             return True
@@ -468,9 +561,22 @@ async def mass_parse(
     active_workers = [0]
     workers = []
 
+    worker_cancel_event = threading.Event()
+    worker_io_tracker: tuple[threading.Condition, list[int]] = (threading.Condition(), [0])
+    try:
+        worker_sig_params = set(inspect.signature(worker_fn).parameters)
+    except (TypeError, ValueError):
+        worker_sig_params = set()
+
     for i, ip_info in enumerate(available_ips[:effective_cap]):
         if queue.empty():
             break
+
+        extra_worker_kwargs: dict[str, Any] = {}
+        if "cancel_event" in worker_sig_params:
+            extra_worker_kwargs["cancel_event"] = worker_cancel_event
+        if "io_tracker" in worker_sig_params:
+            extra_worker_kwargs["io_tracker"] = worker_io_tracker
 
         worker_task = asyncio.create_task(
             worker_fn(
@@ -484,6 +590,7 @@ async def mass_parse(
                 retry_map,
                 active_workers,
                 effective_base_dir,
+                **extra_worker_kwargs,
             )
         )
         workers.append(worker_task)
@@ -491,12 +598,15 @@ async def mass_parse(
     try:
         await asyncio.gather(*workers)
     except BaseException:
+        worker_cancel_event.set()
         for w in workers:
             if not w.done():
                 w.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
+        await asyncio.to_thread(_wait_for_worker_io, worker_io_tracker)
         raise
     finally:
+        await asyncio.to_thread(_wait_for_worker_io, worker_io_tracker)
         saver_stop_event.set()
         saver_task.cancel()
         try:
@@ -620,6 +730,8 @@ async def run_pipeline(
             logger.warning(f"Неудачных продавцов (превышен лимит попыток): {stats['failed_count']}")
         if stats.get("unprocessed_count", 0) > 0:
             logger.error(f"Необработанных продавцов (сбой воркеров): {stats['unprocessed_count']}")
+        if stats.get("partial_count", 0) > 0:
+            logger.warning(f"Частично собранных продавцов: {stats['partial_count']}")
         logger.info("========================================")
 
     if interrupted or missing_input or report_save_failed or stats.get("library_save_failed"):
@@ -627,5 +739,7 @@ async def run_pipeline(
     if stats.get("unprocessed_count", 0) > 0:
         return False
     if stats.get("failed_count", 0) > 0:
+        return False
+    if stats.get("partial_count", 0) > 0:
         return False
     return True

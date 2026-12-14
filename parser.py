@@ -131,6 +131,8 @@ async def parse_worker(
     session_cls: Any = None,
     atomic_writer: Any = None,
     sleep_fn: Any = None,
+    cancel_event: Any = None,
+    io_tracker: Any = None,
 ) -> None:
     """Facade for parse_worker injecting top-level mockable dependencies."""
     mod = sys.modules.get(__name__)
@@ -162,6 +164,8 @@ async def parse_worker(
         session_cls=session_cls,
         atomic_writer=atomic_writer,
         sleep_fn=sleep_fn,
+        cancel_event=cancel_event,
+        io_tracker=io_tracker,
     )
 
 
@@ -220,7 +224,13 @@ async def run_pipeline(
 async def main_async(base_dir: str | None = None) -> bool:
     """Entry point for running the market scraping pipeline."""
     mod = sys.modules.get(__name__)
-    cur_base_dir = base_dir if base_dir is not None else getattr(mod, "BASE_DIR", BASE_DIR)
+    env_base_dir = os.environ.get("FUNPAY_BASE_DIR")
+    if base_dir is not None:
+        cur_base_dir = base_dir
+    elif isinstance(env_base_dir, str) and env_base_dir.strip():
+        cur_base_dir = await asyncio.to_thread(os.path.abspath, env_base_dir.strip())
+    else:
+        cur_base_dir = getattr(mod, "BASE_DIR", BASE_DIR)
     pipeline_fn = getattr(mod, "run_pipeline", run_pipeline)
     ok: bool = await pipeline_fn(base_dir=cur_base_dir)
     return ok

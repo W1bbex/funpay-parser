@@ -1286,3 +1286,131 @@ def test_mass_parse_requeues_completed_seller_with_mismatched_report_id(tmp_path
         proxy_loader=lambda: [],
     ))
     assert visited == ["777"]
+
+
+def test_runner_queue_bom_null_library_entry_unique_backup_and_missing_canonical_partial(tmp_path):
+    from funpay_analytics.engine.runner import _load_library_sync, _resolve_worker_report_path
+
+    # 1. UTF-8 BOM in queue.txt + {"122": null} in library_v2.json
+    (tmp_path / "queue.txt").write_bytes(b"\xef\xbb\xbf122:10\n")
+    (tmp_path / "library_v2.json").write_text('{"122": null}', encoding="utf-8")
+    (tmp_path / "library_v2.json.bak").write_text('{"good_backup": true}', encoding="utf-8")
+    visited = []
+
+    async def worker(*args):
+        visited.append(args[3].get_nowait())
+        args[3].task_done()
+
+    ok = asyncio.run(
+        run_pipeline(
+            base_dir=str(tmp_path),
+            mass_parser=lambda lib, st, base_dir=None: mass_parse(
+                lib, st, base_dir=base_dir, worker_fn=worker,
+                ranker=AsyncMock(return_value=[{"name": "local", "url": None}]),
+                proxy_loader=lambda: [],
+            ),
+        )
+    )
+    assert ok is True
+    assert visited == ["122"]
+
+    # 2. Corrupt library preserves existing .bak by creating .bak.1
+    (tmp_path / "library_v2.json").write_text("{broken", encoding="utf-8")
+    loaded, load_ok = _load_library_sync(str(tmp_path / "library_v2.json"))
+    assert load_ok is True and loaded == {}
+    assert (tmp_path / "library_v2.json.bak").read_text(encoding="utf-8") == '{"good_backup": true}'
+    assert (tmp_path / "library_v2.json.bak.1").exists()
+
+    # 3. Missing canonical report does NOT rely on library["completed"] cache when routing partial result
+    reports_dir = tmp_path / "reports_v2"
+    reports_dir.mkdir(exist_ok=True)
+    target, is_canonical = _resolve_worker_report_path(
+        str(reports_dir),
+        "500",
+        {"status": "partial", "pagination_truncated": True},
+        {"500": {"status": "completed"}},
+    )
+    assert is_canonical is True
+    assert target.endswith("seller_500.json")
+    assert "partial" not in target
+
+    # 4. Invalid non-empty queue fails without clearing file
+    (tmp_path / "queue.txt").write_text("not_an_id\nbad_line\n", encoding="utf-8")
+    assert asyncio.run(run_pipeline(base_dir=str(tmp_path))) is False
+    assert "not_an_id" in (tmp_path / "queue.txt").read_text(encoding="utf-8")
+
+
+def test_parse_worker_404_resets_consecutive_errors_and_partial_run_returns_false(tmp_path):
+    queue: asyncio.Queue[str] = asyncio.Queue()
+    for uid in ("1", "404a", "2", "404b", "3", "4"):
+        queue.put_nowait(uid)
+
+    seen_counts: dict[str, int] = {}
+
+    async def fake_parser(client, uid, **kwargs):
+        seen_counts[uid] = seen_counts.get(uid, 0) + 1
+        if uid.startswith("404"):
+            raise ScraperNotFoundError()
+        if uid in ("1", "2", "3") and seen_counts[uid] == 1:
+            return None
+        return {"seller_id": uid, "total_reviews": 1, "status": "partial", "pagination_truncated": True, "categories": {}}
+
+    mock_session = AsyncMock()
+    mock_session.__aenter__.return_value = mock_session
+    library: dict = {}
+    stats: dict = {"parsed_count": 0, "total_reviews": 0, "errors": 0, "failed_count": 0, "proxy_success": {}}
+    asyncio.run(
+        parse_worker(
+            1, "direct", None, queue, [], library, stats,
+            base_dir=str(tmp_path),
+            profile_parser=fake_parser,
+            session_cls=MagicMock(return_value=mock_session),
+            sleep_fn=AsyncMock(),
+        )
+    )
+    assert queue.empty()
+    assert library["3"]["status"] == "partial"
+    assert library["4"]["status"] == "partial"
+
+    (tmp_path / "queue.txt").write_text("3:1\n", encoding="utf-8")
+
+    async def partial_mass_parse(lib, st, base_dir=None):
+        st["parsed_count"] = 1
+        st["partial_count"] = 1
+        return []
+
+    assert asyncio.run(run_pipeline(base_dir=str(tmp_path), mass_parser=partial_mass_parse)) is False
+
+
+def test_fetch_ids_retry_keeps_target_cap_and_preserves_failed_pages_on_queue_write_error(tmp_path):
+    async def page_fetch_partial(page, *args, **kwargs):
+        if page == 1:
+            return [(str(100 + i), 100 - i) for i in range(20)]
+        return []
+
+    with patch("fetch_ids.load_proxies", return_value=[]):
+        with patch("fetch_ids.fetch_page", side_effect=page_fetch_partial):
+            ok_partial = asyncio.run(fetch_ids.main(target_count=21, reset_queue=True, base_dir=str(tmp_path)))
+    assert ok_partial is False
+    assert (tmp_path / "failed_pages.txt").read_text(encoding="utf-8").strip() == "2"
+
+    # Retry failed page 2 with 20 results -> total queue must stay capped at 21
+    async def page_fetch_retry(page, *args, **kwargs):
+        return [(str(200 + i), 50 - i) for i in range(20)]
+
+    with patch("fetch_ids.load_proxies", return_value=[]):
+        with patch("fetch_ids.fetch_page", side_effect=page_fetch_retry):
+            ok_retry = asyncio.run(fetch_ids.main(use_failed_only=True, base_dir=str(tmp_path)))
+    assert ok_retry is True
+    lines = [ln.strip() for ln in (tmp_path / "queue.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 21
+    assert not (tmp_path / "failed_pages.txt").exists()
+
+    # If writing queue.txt fails, failed_pages.txt must NOT be removed
+    (tmp_path / "failed_pages.txt").write_text("1\n", encoding="utf-8")
+    with patch("fetch_ids.load_proxies", return_value=[]):
+        with patch("fetch_ids.fetch_page", side_effect=page_fetch_retry):
+            with patch("fetch_ids.atomic_write_lines", side_effect=lambda p, l: False if "queue.txt" in str(p) else True):
+                ok_write_fail = asyncio.run(fetch_ids.main(use_failed_only=True, base_dir=str(tmp_path)))
+    assert ok_write_fail is False
+    assert (tmp_path / "failed_pages.txt").exists()

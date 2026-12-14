@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
 import random
@@ -20,6 +21,7 @@ from bs4 import BeautifulSoup
 from curl_cffi import requests
 
 from funpay_analytics.core import (
+    atomic_write_json,
     atomic_write_lines,
     get_browser_for_proxy,
     load_proxies,
@@ -27,6 +29,7 @@ from funpay_analytics.core import (
     resolve_base_dir,
     sanitize_proxy_secrets,
 )
+from funpay_analytics.core.seller_report import seller_id_key
 
 _PROXY_LOCK = threading.Lock()
 _PROXY_DISK_LOCK = threading.Lock()
@@ -134,7 +137,7 @@ def mark_proxy(
 def _load_failed_pages_sync(failed_file: str) -> list[int]:
     if not os.path.exists(failed_file):
         return []
-    with open(failed_file, encoding="utf-8") as f:
+    with open(failed_file, encoding="utf-8-sig") as f:
         return [int(line.strip()) for line in f if line.strip().isascii() and line.strip().isdigit()]
 
 
@@ -142,17 +145,32 @@ def _load_queue_sync(queue_path: str) -> dict[str, int]:
     all_ids: dict[str, int] = {}
     if not os.path.exists(queue_path):
         return all_ids
-    with open(queue_path, encoding="utf-8") as f:
+    with open(queue_path, encoding="utf-8-sig") as f:
         for line in f:
             line_str = line.strip()
             if line_str and not line_str.startswith("#"):
                 parts = line_str.split(":")
-                uid = parts[0].strip()
-                if uid.isascii() and uid.isdigit():
+                uid = seller_id_key(parts[0].strip())
+                if uid is not None:
                     c_raw = parts[1].strip() if len(parts) == 2 else ""
                     count = int(c_raw) if (c_raw.isascii() and c_raw.isdigit()) else 0
                     all_ids[uid] = count
     return all_ids
+
+
+def _load_remaining_cap_sync(meta_file: str) -> int | None:
+    if not os.path.exists(meta_file):
+        return None
+    try:
+        with open(meta_file, encoding="utf-8-sig") as f:
+            payload = json.load(f)
+        if isinstance(payload, dict):
+            cap = payload.get("remaining_cap")
+            if type(cap) is int and cap >= 0:
+                return cap
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _remove_file_if_exists_sync(path: str) -> None:
@@ -361,17 +379,21 @@ async def main(
     base_dir: str | None = None,
 ) -> bool:
     logger.info("=== ЗАПУСК ПАРСИНГА ОЧЕРЕДИ С RMTHUB ===")
-    effective_base_dir = base_dir or str(resolve_base_dir())
+    effective_base_dir = str(resolve_base_dir(base_dir))
     failed_file = os.path.join(effective_base_dir, "failed_pages.txt")
+    meta_file = os.path.join(effective_base_dir, ".fetch_queue_meta.json")
 
     pages_to_load: list[int] = []
+    retry_cap: int | None = None
 
     if use_failed_only:
         saved_fails = await asyncio.to_thread(_load_failed_pages_sync, failed_file)
         if saved_fails:
             pages_to_load = saved_fails
+            retry_cap = await asyncio.to_thread(_load_remaining_cap_sync, meta_file)
             logger.info(f"Будут перепаршены только пропущенные страницы: {pages_to_load}")
 
+    effective_retry_mode = bool(use_failed_only and pages_to_load)
     if not pages_to_load:
         if target_count is None:
             try:
@@ -447,15 +469,19 @@ async def main(
         raise
 
     new_ids: dict[str, int] = {}
+    cap_limit = retry_cap if effective_retry_mode else (target_count if not use_failed_only else None)
     for page in sorted(results_by_page):
         for uid, count in results_by_page[page]:
             if uid in new_ids:
                 new_ids[uid] = max(new_ids[uid], count)
                 continue
-            if not use_failed_only and target_count is not None and len(new_ids) >= target_count:
+            if effective_retry_mode and uid in all_ids:
+                all_ids[uid] = max(all_ids[uid], count)
+                continue
+            if cap_limit is not None and len(new_ids) >= cap_limit:
                 break
             new_ids[uid] = count
-        if not use_failed_only and target_count is not None and len(new_ids) >= target_count:
+        if cap_limit is not None and len(new_ids) >= cap_limit:
             break
 
     for uid, count in new_ids.items():
@@ -463,28 +489,48 @@ async def main(
 
     logger.info(f"Собрано уникальных продавцов в очереди: {len(all_ids)}")
 
-    if failed_pages:
-        logger.warning(f"Неудачные страницы: {len(failed_pages)} шт.")
-        if await asyncio.to_thread(atomic_write_lines, failed_file, [str(p) for p in failed_pages]):
-            logger.info(f"Неудачные страницы сохранены в failed_pages.txt ({len(failed_pages)} шт).")
-        else:
-            logger.error("Не удалось записать failed_pages.txt!")
-    else:
-        logger.success("Все запрошенные страницы успешно обработаны!")
-        await asyncio.to_thread(_remove_file_if_exists_sync, failed_file)
-
     if not results and failed_pages:
+        logger.warning(f"Неудачные страницы: {len(failed_pages)} шт.")
+        await asyncio.to_thread(atomic_write_lines, failed_file, [str(p) for p in failed_pages])
+        if cap_limit is not None:
+            await asyncio.to_thread(
+                atomic_write_json,
+                meta_file,
+                {"remaining_cap": max(0, cap_limit - len(new_ids))},
+            )
         logger.error("Ни одна страница RMTHub не загружена! Существующий queue.txt сохранен без изменений.")
         return False
 
     lines_to_write = [
         f"{uid}:{count}" for uid, count in sorted(all_ids.items(), key=lambda x: x[1], reverse=True)
     ]
-    if await asyncio.to_thread(atomic_write_lines, queue_path, lines_to_write):
-        logger.success(f"Сохранено в queue.txt ({len(all_ids)} продавцов)!")
-        return True
-    logger.error(f"Не удалось сохранить очередь в {queue_path}!")
-    return False
+    queue_written = await asyncio.to_thread(atomic_write_lines, queue_path, lines_to_write)
+    if not queue_written:
+        logger.error(f"Не удалось сохранить очередь в {queue_path}!")
+        if failed_pages:
+            await asyncio.to_thread(atomic_write_lines, failed_file, [str(p) for p in failed_pages])
+        return False
+
+    if failed_pages:
+        logger.warning(f"Неудачные страницы: {len(failed_pages)} шт.")
+        failed_written = await asyncio.to_thread(atomic_write_lines, failed_file, [str(p) for p in failed_pages])
+        if not failed_written:
+            logger.error("Не удалось записать failed_pages.txt!")
+            return False
+        if cap_limit is not None:
+            await asyncio.to_thread(
+                atomic_write_json,
+                meta_file,
+                {"remaining_cap": max(0, cap_limit - len(new_ids))},
+            )
+        logger.warning(f"Очередь обновлена частично; не удалось загрузить {len(failed_pages)} страниц.")
+        return False
+
+    logger.success("Все запрошенные страницы успешно обработаны!")
+    await asyncio.to_thread(_remove_file_if_exists_sync, failed_file)
+    await asyncio.to_thread(_remove_file_if_exists_sync, meta_file)
+    logger.success(f"Сохранено в queue.txt ({len(all_ids)} продавцов)!")
+    return True
 
 
 def cli_main() -> None:
