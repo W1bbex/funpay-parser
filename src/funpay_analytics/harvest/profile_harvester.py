@@ -6,9 +6,10 @@ import re
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 from bs4 import BeautifulSoup
 from funpayparsers.parsers import ProfilePageParser
-from funpay_analytics.core.snapshot_time import parse_snapshot_time
+from funpay_analytics.core.snapshot_time import parse_snapshot_time, snapshot_time_key
 from funpay_analytics.storage.db import get_db
 from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_snapshot_with_status
 
@@ -52,6 +53,49 @@ def _has_db_profile_reference(content_sha256: str, *, db_opened: bool) -> bool:
             return cursor.fetchone() is not None
     except Exception:
         return db_opened
+
+
+def _extract_section_names_by_space(html_content: str) -> dict[tuple[str, int], str]:
+    """Maps `(space, category_id)` (`lots` vs `chips`) to native section title."""
+    soup = BeautifulSoup(html_content, "html.parser")
+    names: dict[tuple[str, int], str] = {}
+    for c in soup.select("div.offer-list-title"):
+        a_tag = c.find("a")
+        if a_tag:
+            href = a_tag.get("href")
+            if isinstance(href, str):
+                m = re.search(r"/(lots|chips)/(\d+)/", href)
+                if m:
+                    space = m.group(1).lower()
+                    cat_id = int(m.group(2))
+                    names[(space, cat_id)] = c.text.strip()
+    return names
+
+
+def _parse_offer_id(raw_id: object, raw_source: object) -> int | None:
+    """Strictly parses a positive integer offer ID, tolerating extra query parameters in raw strings/URLs."""
+    if type(raw_id) is int:
+        return raw_id if raw_id > 0 else None
+    if isinstance(raw_id, str):
+        cleaned = raw_id.strip()
+        if cleaned.isascii() and cleaned.isdigit():
+            val = int(cleaned)
+            return val if val > 0 else None
+        if "id=" in cleaned or "&" in cleaned:
+            qs = parse_qs(cleaned if "id=" in cleaned else f"id={cleaned}")
+            cand = (qs.get("id") or [""])[0].strip()
+            if cand.isascii() and cand.isdigit():
+                val = int(cand)
+                return val if val > 0 else None
+    if isinstance(raw_source, str) and "id=" in raw_source:
+        m_href = re.search(r'href\s*=\s*["\']([^"\']+)["\']', raw_source)
+        if m_href:
+            qs = parse_qs(urlparse(m_href.group(1)).query)
+            cand = (qs.get("id") or [""])[0].strip()
+            if cand.isascii() and cand.isdigit():
+                val = int(cand)
+                return val if val > 0 else None
+    return None
 
 
 def parse_profile(
@@ -106,25 +150,35 @@ def import_profile_from_file(
     imported_at_utc = datetime.now(timezone.utc).isoformat()
 
     profile_data, category_names = parse_profile(html_content, profile_data=profile_data)
+    section_names_by_space = _extract_section_names_by_space(html_content)
 
     parsed_lots: dict[int, dict[str, Any]] = {}
-    for _, categories in (profile_data.offers or {}).items():
+    skipped_offers_count = 0
+    for subcat_key, categories in (profile_data.offers or {}).items():
         if not categories or not hasattr(categories, "items"):
             continue
+        space = "chips" if "chips" in str(subcat_key).lower() else "lots"
         for cat_id, offers_list in categories.items():
             if not offers_list:
                 continue
-            native_section_name = category_names.get(cat_id, "Unknown")
+            native_section_name = section_names_by_space.get(
+                (space, int(cat_id)),
+                category_names.get(cat_id, "Unknown"),
+            )
             for offer in offers_list:
                 if offer.id is None:
+                    skipped_offers_count += 1
                     continue
-                try:
-                    lot_id = int(offer.id)
-                except (ValueError, TypeError):
+                lot_id = _parse_offer_id(offer.id, getattr(offer, "raw_source", None))
+                if lot_id is None:
+                    skipped_offers_count += 1
                     continue
                 visible_price_minor = None
                 if offer.price and offer.price.value is not None:
                     visible_price_minor = int((Decimal(str(offer.price.value)) * Decimal('100')).to_integral_value())
+                raw_amount = getattr(offer, "amount", None)
+                stock_val = raw_amount if (type(raw_amount) is int and raw_amount >= 0) else None
+                is_disabled = getattr(offer, "disabled", None) is True
                 parsed_lots[lot_id] = {
                     "lot_id": lot_id,
                     "category_id": str(cat_id),
@@ -133,6 +187,8 @@ def import_profile_from_file(
                     "visible_price_minor": visible_price_minor,
                     "data_s_decimal": _extract_data_s(offer.raw_source),
                     "auto_delivery": offer.auto_delivery,
+                    "stock": stock_val,
+                    "is_active": 0 if is_disabled else 1,
                 }
 
     raw_snap_path = get_raw_snapshot_path('profile', file_bytes, 'html')
@@ -145,13 +201,13 @@ def import_profile_from_file(
             try:
                 cursor = conn.cursor()
                 cursor.execute("BEGIN IMMEDIATE")
+                conn.create_function("snapshot_time_key", 1, snapshot_time_key, deterministic=True)
 
                 cursor.execute('''
                     SELECT id, fetched_at_utc, created_at_utc FROM raw_snapshots
                     WHERE source_type=? AND external_id=? AND content_sha256=?
                 ''', ('profile', str(seller_id), content_sha256))
                 existing_snap_row = cursor.fetchone()
-                reimported_existing_snapshot = existing_snap_row is not None
                 if existing_snap_row is not None:
                     parsed_existing_dt = parse_snapshot_time(existing_snap_row[1])
                     if parsed_existing_dt is None:
@@ -203,6 +259,7 @@ def import_profile_from_file(
                 rating = profile_data.rating.stars if (profile_data.rating and profile_data.rating.stars is not None) else None
                 reviews_count = profile_data.rating.reviews_amount if profile_data.rating else 0
 
+                this_key = snapshot_time_key(observed_at_utc) or observed_at_utc
                 cursor.execute("SELECT last_seen_at FROM sellers WHERE id=?", (seller_id,))
                 existing_seller = cursor.fetchone()
                 should_update_current_state = True
@@ -212,25 +269,72 @@ def import_profile_from_file(
                         VALUES (?, ?, ?, ?, ?, ?, ?)
                     ''', (seller_id, username, status, reg_date_text, rating, reviews_count, observed_at_utc))
                 else:
-                    existing_last_seen = existing_seller[0]
-                    if isinstance(existing_last_seen, str) and existing_last_seen.strip():
-                        old_dt = parse_snapshot_time(existing_last_seen)
-                        if old_dt is not None:
-                            should_update_current_state = observed_dt >= old_dt
-                        else:
-                            should_update_current_state = observed_at_utc >= existing_last_seen.strip()
+                    # Check against any newer profile snapshot (including equal-timestamp with higher id)
+                    cursor.execute(
+                        """
+                        SELECT rs.id,
+                               COALESCE(
+                                   snapshot_time_key(rs.fetched_at_utc),
+                                   snapshot_time_key(rs.created_at_utc)
+                               ) AS time_k
+                        FROM raw_snapshots rs
+                        WHERE rs.seller_id = ? AND rs.source_type = 'profile' AND rs.parser_status = 'success'
+                        ORDER BY time_k DESC, rs.id DESC
+                        LIMIT 1
+                        """,
+                        (seller_id,),
+                    )
+                    latest_profile = cursor.fetchone()
+                    if latest_profile is not None and latest_profile[1] is not None:
+                        if (str(latest_profile[1]), int(latest_profile[0])) > (this_key, int(snapshot_id)):
+                            should_update_current_state = False
 
-                    if should_update_current_state and reimported_existing_snapshot and observed_at is None:
+                    # Check against complete non-incomplete snapshots (or manual seller rows without snapshots)
+                    if should_update_current_state:
                         cursor.execute(
                             """
-                            SELECT 1 FROM raw_snapshots
-                            WHERE seller_id = ? AND source_type = 'profile' AND parser_status = 'success' AND id > ?
+                            SELECT rs.id,
+                                   COALESCE(
+                                       snapshot_time_key(CASE WHEN json_valid(rs.metadata_json) THEN json_extract(rs.metadata_json, '$.collected_at') END),
+                                       snapshot_time_key(rs.fetched_at_utc),
+                                       snapshot_time_key(rs.created_at_utc)
+                                   ) AS time_k
+                            FROM raw_snapshots rs
+                            WHERE rs.seller_id = ?
+                              AND rs.source_type IN ('seller_snapshot_v2', 'reviews')
+                              AND rs.parser_status = 'success'
+                            ORDER BY time_k DESC, rs.id DESC
                             LIMIT 1
                             """,
-                            (seller_id, snapshot_id),
+                            (seller_id,),
                         )
-                        if cursor.fetchone() is not None:
-                            should_update_current_state = False
+                        latest_complete_json = cursor.fetchone()
+                        if latest_complete_json is not None and latest_complete_json[1] is not None:
+                            if str(latest_complete_json[1]) > this_key:
+                                should_update_current_state = False
+
+                        # Also honor direct sellers.last_seen_at if no incomplete snapshot explains it
+                        existing_last_seen = existing_seller[0]
+                        if should_update_current_state and isinstance(existing_last_seen, str) and existing_last_seen.strip():
+                            old_dt = parse_snapshot_time(existing_last_seen)
+                            if old_dt is not None and observed_dt < old_dt:
+                                old_key = snapshot_time_key(existing_last_seen)
+                                has_incomplete_at_old_key = cursor.execute(
+                                    """
+                                    SELECT 1 FROM raw_snapshots rs
+                                    WHERE rs.seller_id = ?
+                                      AND rs.parser_status IN ('partial', 'limited')
+                                      AND COALESCE(
+                                          snapshot_time_key(CASE WHEN json_valid(rs.metadata_json) THEN json_extract(rs.metadata_json, '$.collected_at') END),
+                                          snapshot_time_key(rs.fetched_at_utc),
+                                          snapshot_time_key(rs.created_at_utc)
+                                      ) = ?
+                                    LIMIT 1
+                                    """,
+                                    (seller_id, old_key),
+                                ).fetchone() is not None
+                                if not has_incomplete_at_old_key:
+                                    should_update_current_state = False
 
                     if should_update_current_state:
                         cursor.execute('''
@@ -238,7 +342,7 @@ def import_profile_from_file(
                             WHERE id=?
                         ''', (username, status, reg_date_text, rating, reviews_count, observed_at_utc, seller_id))
 
-                if should_update_current_state:
+                if should_update_current_state and skipped_offers_count == 0:
                     cursor.execute('UPDATE lots SET is_active=0 WHERE seller_id=?', (seller_id,))
 
                 if parsed_lots:
@@ -264,12 +368,20 @@ def import_profile_from_file(
                     if should_update_current_state:
                         cursor.executemany('''
                             INSERT INTO lots (id, seller_id, category_id, is_active)
-                            VALUES (?, ?, ?, 1)
+                            VALUES (?, ?, ?, ?)
                             ON CONFLICT(id) DO UPDATE SET
-                                is_active=1,
+                                is_active=excluded.is_active,
                                 category_id=excluded.category_id,
                                 seller_id=excluded.seller_id
-                        ''', [(lot_id, seller_id, parsed_lots[lot_id]["category_id"]) for lot_id in lot_ids])
+                        ''', [
+                            (
+                                lot_id,
+                                seller_id,
+                                parsed_lots[lot_id]["category_id"],
+                                parsed_lots[lot_id]["is_active"],
+                            )
+                            for lot_id in lot_ids
+                        ])
                     else:
                         cursor.executemany('''
                             INSERT INTO lots (id, seller_id, category_id, is_active)
@@ -282,14 +394,16 @@ def import_profile_from_file(
                     cursor.executemany('''
                         INSERT INTO lot_snapshots (
                             lot_id, seller_id, native_section_id, native_section_name,
-                            title_raw, visible_price_minor, data_s_decimal, auto_delivery, raw_snapshot_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            title_raw, visible_price_minor, data_s_decimal, stock, auto_delivery, snapshot_time_utc, raw_snapshot_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(raw_snapshot_id, lot_id) DO UPDATE SET
                             native_section_name=excluded.native_section_name,
                             title_raw=excluded.title_raw,
                             visible_price_minor=excluded.visible_price_minor,
                             data_s_decimal=excluded.data_s_decimal,
-                            auto_delivery=excluded.auto_delivery
+                            stock=excluded.stock,
+                            auto_delivery=excluded.auto_delivery,
+                            snapshot_time_utc=excluded.snapshot_time_utc
                     ''', [
                         (
                             lot_id,
@@ -299,7 +413,9 @@ def import_profile_from_file(
                             parsed_lots[lot_id]["title_raw"],
                             parsed_lots[lot_id]["visible_price_minor"],
                             parsed_lots[lot_id]["data_s_decimal"],
+                            parsed_lots[lot_id]["stock"],
                             parsed_lots[lot_id]["auto_delivery"],
+                            observed_at_utc,
                             snapshot_id,
                         )
                         for lot_id in lot_ids

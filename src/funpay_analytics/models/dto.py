@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 from dataclasses import dataclass, field
 from typing import Any
@@ -72,6 +73,8 @@ class SellerSummary:
     is_complete: bool = True
     completeness_status: str = "complete"
     profile_lot_counts: dict[str, int] = field(default_factory=dict)
+    has_reviews_snapshot: bool = True
+    currency: str = "RUB"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SellerSummary:
@@ -91,12 +94,16 @@ class SellerSummary:
         raw_username = data.get("username")
         username = str(raw_username) if raw_username is not None else "Unknown"
 
+        raw_currency = data.get("currency")
+        currency = "RUB"
+        if isinstance(raw_currency, str) and raw_currency.strip():
+            currency = raw_currency.strip().upper()
+            if currency == "RUR":
+                currency = "RUB"
+
         raw_total = data.get("total_reviews")
-        total_reviews = 0
-        if isinstance(raw_total, int) and not isinstance(raw_total, bool):
-            total_reviews = max(0, raw_total)
-        elif isinstance(raw_total, str) and raw_total.strip().isascii() and raw_total.strip().isdigit():
-            total_reviews = int(raw_total.strip())
+        has_explicit_total = isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0
+        total_reviews = raw_total if (isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0) else 0
 
         raw_cats = data.get("categories") or {}
 
@@ -109,7 +116,11 @@ class SellerSummary:
                 lots = cat_val.get("candidate_lots") or []
                 rev_count = len(revs) if isinstance(revs, list) else 0
                 lot_count = len(lots) if isinstance(lots, list) else 0
-                total_sum = sum_review_prices_minor(revs) / 100 if isinstance(revs, list) else 0.0
+                total_sum = (
+                    sum_review_prices_minor(revs, expected_currency=currency) / 100
+                    if isinstance(revs, list)
+                    else 0.0
+                )
                 categories.append(
                     CategorySummary(
                         name=str(cat_name),
@@ -119,12 +130,12 @@ class SellerSummary:
                     )
                 )
 
-        if not total_reviews and categories:
+        if not has_explicit_total and categories:
             total_reviews = sum(c.review_count for c in categories)
 
         raw_rating = data.get("rating")
         rating: float | None = None
-        if raw_rating is not None:
+        if raw_rating is not None and not isinstance(raw_rating, bool):
             try:
                 rating = float(raw_rating)
             except (TypeError, ValueError):
@@ -143,11 +154,31 @@ class SellerSummary:
             categories=categories,
             is_complete=is_complete,
             completeness_status=completeness_status,
+            has_reviews_snapshot=True,
+            currency=currency,
         )
 
     @classmethod
     def from_db(cls, conn: Any, seller_id: int) -> SellerSummary | None:
         """Loads seller summary and category breakdown directly from SQLite."""
+        started_tx = False
+        if not getattr(conn, "in_transaction", False):
+            try:
+                conn.execute("BEGIN")
+                started_tx = True
+            except (AttributeError, sqlite3.Error):
+                started_tx = False
+        try:
+            return cls._from_db_in_tx(conn, seller_id)
+        finally:
+            if started_tx and getattr(conn, "in_transaction", False):
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+
+    @classmethod
+    def _from_db_in_tx(cls, conn: Any, seller_id: int) -> SellerSummary | None:
         cursor = conn.cursor()
         cursor.execute(
             "SELECT id, name, rating, reviews_count FROM sellers WHERE id = ?",
@@ -194,6 +225,7 @@ class SellerSummary:
         is_complete = True
         completeness_status = "complete"
         snap_total_reviews: int | None = None
+        currency = "RUB"
         if review_snap_row is not None:
             snap_status = review_snap_row[1]
             snap_meta_raw = review_snap_row[2]
@@ -209,6 +241,9 @@ class SellerSummary:
                 raw_snap_total = meta_obj.get("total_reviews")
                 if isinstance(raw_snap_total, int) and not isinstance(raw_snap_total, bool) and raw_snap_total >= 0:
                     snap_total_reviews = raw_snap_total
+                raw_meta_curr = meta_obj.get("currency")
+                if isinstance(raw_meta_curr, str) and raw_meta_curr.strip():
+                    currency = "RUB" if raw_meta_curr.strip().upper() == "RUR" else raw_meta_curr.strip().upper()
 
             if snap_status in ("partial", "limited"):
                 is_complete = False
@@ -315,6 +350,7 @@ class SellerSummary:
         elif not total_reviews and categories:
             total_reviews = sum(c.review_count for c in categories)
 
+        has_reviews_snapshot = (review_snap_row is not None) or bool(cat_stats)
         categories.sort(key=lambda c: c.total_rub, reverse=True)
         return cls(
             seller_id=seller_id,
@@ -326,4 +362,6 @@ class SellerSummary:
             profile_lot_counts=profile_lot_counts,
             is_complete=is_complete,
             completeness_status=completeness_status,
+            has_reviews_snapshot=has_reviews_snapshot,
+            currency=currency,
         )

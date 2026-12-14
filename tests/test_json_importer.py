@@ -800,3 +800,110 @@ def test_import_seller_json_rejects_mismatched_currency_in_prices(tmp_path, bad_
     assert not (list(raw_dir.glob("*.gz")) if raw_dir.exists() else [])
     with get_db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM sellers WHERE id IN (828282, 828283)").fetchone()[0] == 0
+
+
+def test_json_importer_rejects_error_status_persists_meta_and_order_invariant_state(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from funpay_analytics.harvest.profile_harvester import import_profile_from_file
+
+    # 1. status="error" / "failed" rejected before saving raw archive
+    err_payload = get_base_contract()
+    err_payload["seller_id"] = "9501"
+    err_payload["status"] = "error"
+    err_file = tmp_path / "err_report.json"
+    err_file.write_text(json.dumps(err_payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="статус"):
+        import_seller_json(str(err_file))
+
+    # 2. rating, review order_id, and snapshot_time_utc saved; equal timestamp A->B->A keeps B
+    a_payload = {
+        "schema_version": 2,
+        "seller_id": "9502",
+        "username": "SellerA",
+        "rating": 4.85,
+        "currency": "RUB",
+        "collected_at": "2026-02-01T10:00:00Z",
+        "categories": {
+            "Steam": {
+                "reviews": [{"price": 100.0, "rating": 5, "text": "a", "date": "today", "order_id": "ORD9502"}],
+                "candidate_lots": [{"id": "7001", "section": "Steam", "text": "LotA", "price": 100.0}],
+            }
+        },
+    }
+    b_payload = {
+        **a_payload,
+        "username": "SellerB",
+        "categories": {
+            "Steam": {
+                "reviews": [{"price": 200.0, "rating": 5, "text": "b", "date": "today"}],
+                "candidate_lots": [{"id": "7002", "section": "Steam", "text": "LotB", "price": 200.0}],
+            }
+        },
+    }
+    fa = tmp_path / "a.json"
+    fb = tmp_path / "b.json"
+    fa.write_text(json.dumps(a_payload), encoding="utf-8")
+    fb.write_text(json.dumps(b_payload), encoding="utf-8")
+    import_seller_json(str(fa))
+    import_seller_json(str(fb))
+    import_seller_json(str(fa))
+
+    with get_db() as conn:
+        seller = conn.execute("SELECT name, rating FROM sellers WHERE id=9502").fetchone()
+        oid = conn.execute("SELECT order_id FROM reviews WHERE seller_id=9502 AND order_id IS NOT NULL").fetchone()
+        lot_time = conn.execute("SELECT snapshot_time_utc FROM lot_snapshots WHERE lot_id=7001").fetchone()
+        lot_a_active = conn.execute("SELECT is_active FROM lots WHERE id=7001").fetchone()[0]
+    assert seller["name"] == "SellerB"
+    assert seller["rating"] == 4.85
+    assert oid[0] == "ORD9502"
+    assert lot_time[0] == "2026-02-01T10:00:00+00:00"
+    assert lot_a_active == 1
+
+    # 3. Limited JSON does not block full HTML profile or change complete reviews_count under permutation
+    lim_payload = {
+        "schema_version": 2,
+        "seller_id": "9503",
+        "username": "Seller9503",
+        "currency": "RUB",
+        "truncated_by_limit": True,
+        "total_reviews": 1,
+        "collected_at": "2026-03-10T10:00:00Z",
+        "categories": {},
+    }
+    full_payload = {
+        "schema_version": 2,
+        "seller_id": "9503",
+        "username": "Seller9503",
+        "currency": "RUB",
+        "total_reviews": 5,
+        "collected_at": "2026-03-01T10:00:00Z",
+        "categories": {},
+    }
+    f_lim = tmp_path / "lim.json"
+    f_full = tmp_path / "full.json"
+    f_lim.write_text(json.dumps(lim_payload), encoding="utf-8")
+    f_full.write_text(json.dumps(full_payload), encoding="utf-8")
+    import_seller_json(str(f_lim))
+    import_seller_json(str(f_full))
+
+    prof_file = tmp_path / "prof9503.html"
+    prof_file.write_text("<html><body></body></html>", encoding="utf-8")
+    parsed_prof = SimpleNamespace(
+        user_id=9503,
+        username="Prof9503",
+        status_text="Online",
+        registration_date_text="Reg",
+        rating=SimpleNamespace(stars=5.0, reviews_amount=5),
+        offers={"offers": {1: [SimpleNamespace(id="8002", title="LiveLot", price=SimpleNamespace(value=100), raw_source=None, auto_delivery=False, disabled=False, amount=1)]}},
+    )
+    with patch("funpay_analytics.harvest.profile_harvester.ProfilePageParser") as mp:
+        mp.return_value.parse.return_value = parsed_prof
+        import_profile_from_file(str(prof_file), observed_at="2026-03-05T10:00:00Z")
+
+    with get_db() as conn:
+        rev_cnt = conn.execute("SELECT reviews_count FROM sellers WHERE id=9503").fetchone()[0]
+        lot_active = conn.execute("SELECT is_active FROM lots WHERE id=8002").fetchone()[0]
+    assert rev_cnt == 5
+    assert lot_active == 1

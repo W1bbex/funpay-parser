@@ -623,3 +623,75 @@ def test_rejects_reimport_of_same_profile_with_different_observation_time(tmp_pa
         seen = conn.execute("SELECT last_seen_at FROM sellers WHERE id=444").fetchone()[0]
         observed = conn.execute("SELECT fetched_at_utc FROM raw_snapshots WHERE seller_id=444").fetchone()[0]
     assert observed == seen == "2025-01-02T00:00:00+00:00"
+
+
+def test_profile_harvester_query_offer_id_spaces_disabled_stock_and_equal_ts(tmp_path, monkeypatch):
+    from funpayparsers.parsers import ProfilePageParser
+
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(tmp_path / "harv_real.sqlite3"))
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path / "data"))
+    init_db()
+
+    html = """<!DOCTYPE html>
+    <html>
+      <head><link rel="canonical" href="https://funpay.com/users/555/"></head>
+      <body data-app-data='{"userId":0,"locale":"ru"}'>
+        <header>
+          <a class="dropdown-toggle menu-item-currencies">₽</a>
+          <a class="dropdown-toggle menu-item-langs"><i class="menu-icon icon-lang-ru"></i></a>
+        </header>
+        <div class="profile-header">
+          <h1 class="mb40"><span class="mr4">RealSeller</span></h1>
+          <div class="avatar-photo" style="background-image: url(x)"></div>
+          <div class="param-item"><div>Регистрация</div><div>1 января 2024<br>1 год</div></div>
+          <span class="media-user-status">Онлайн</span>
+        </div>
+        <div class="mb20">
+          <div class="offer">
+            <div class="offer-list-title"><a href="https://funpay.com/lots/1/">Items</a></div>
+            <a class="tc-item" href="https://funpay.com/lots/offer?id=10&lang=ru">
+              <div class="tc-desc"><div class="tc-desc-text">Active Item</div></div>
+              <div class="tc-amount">12</div>
+              <div class="tc-price" data-s="100">100 ₽</div>
+            </a>
+            <a class="tc-item warning" href="https://funpay.com/lots/offer?id=11&lang=ru">
+              <div class="tc-desc"><div class="tc-desc-text">Disabled Item</div></div>
+              <div class="tc-price" data-s="50">50 ₽</div>
+            </a>
+          </div>
+          <div class="offer">
+            <div class="offer-list-title"><a href="https://funpay.com/chips/1/">Gold</a></div>
+            <a class="tc-item" href="https://funpay.com/chips/offer?id=20">
+              <div class="tc-price" data-s="10">10 ₽</div>
+            </a>
+          </div>
+        </div>
+      </body>
+    </html>"""
+    p_file = tmp_path / "real_prof.html"
+    p_file.write_text(html, encoding="utf-8")
+
+    # Verify real ProfilePageParser works end-to-end with extra ?lang=ru param, chips/1 vs lots/1, disabled, stock
+    _ = ProfilePageParser(html)
+    sid, cnt = import_profile_from_file(str(p_file), observed_at="2026-01-01T00:00:00Z")
+    assert sid == 555
+    assert cnt == 3
+
+    with get_db() as conn:
+        lots = {row["id"]: row["is_active"] for row in conn.execute("SELECT id, is_active FROM lots WHERE seller_id=555")}
+        snaps = {
+            row["lot_id"]: (row["native_section_name"], row["stock"], row["snapshot_time_utc"])
+            for row in conn.execute("SELECT lot_id, native_section_name, stock, snapshot_time_utc FROM lot_snapshots WHERE seller_id=555")
+        }
+    assert lots == {10: 1, 11: 0, 20: 1}
+    assert snaps[10] == ("Items", 12, "2026-01-01T00:00:00+00:00")
+    assert snaps[20] == ("Gold", None, "2026-01-01T00:00:00+00:00")
+
+    # Equal-timestamp reimport A -> B -> A must preserve B as current state
+    p_b = tmp_path / "prof_b.html"
+    p_b.write_text(html.replace("RealSeller", "SellerB").replace("id=10&lang=ru", "id=10").replace("100 ₽", "100 ₽"), encoding="utf-8")
+    import_profile_from_file(str(p_b), observed_at="2026-01-01T00:00:00Z")
+    import_profile_from_file(str(p_file))
+    with get_db() as conn:
+        name = conn.execute("SELECT name FROM sellers WHERE id=555").fetchone()[0]
+    assert name == "SellerB"
