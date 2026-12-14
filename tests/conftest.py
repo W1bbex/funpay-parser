@@ -4,6 +4,19 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def block_live_network(monkeypatch):
+    """Prevents accidental live HTTP requests during offline test runs."""
+    from curl_cffi import requests as curl_requests
+
+    async def _blocked(*args, **kwargs):
+        raise AssertionError("Live HTTP requests are disabled during tests; mock the transport.")
+
+    monkeypatch.setattr(curl_requests.AsyncSession, "request", _blocked)
+    monkeypatch.setattr(curl_requests.AsyncSession, "get", _blocked)
+    monkeypatch.setattr(curl_requests.AsyncSession, "post", _blocked)
+
+
+@pytest.fixture(autouse=True)
 def hermetic_fs(tmp_path_factory, monkeypatch):
     """Hermetic filesystem sandbox for all tests.
 
