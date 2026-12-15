@@ -944,3 +944,227 @@ def test_json_importer_rejects_unknown_status_and_preserves_complete_card(tmp_pa
     assert summary.total_reviews == 3
     raw_files = list((tmp_path / "data" / "raw" / "seller_snapshot_v2").glob("*.gz"))
     assert len(raw_files) == 1
+
+
+def test_partial_reimport_equal_timestamp_does_not_rollback_seller(tmp_path):
+    from funpay_analytics.models import SellerSummary
+
+    base_partial = {
+        "schema_version": 2,
+        "seller_id": "9602",
+        "currency": "RUB",
+        "status": "partial",
+        "pagination_truncated": True,
+        "collected_at": "2026-04-01T10:00:00Z",
+        "categories": {
+            "Keys": {"reviews": [{"price": 100.0, "rating": 5, "text": "p", "date": "today"}], "candidate_lots": []}
+        },
+    }
+    fa = tmp_path / "pa.json"
+    fb = tmp_path / "pb.json"
+    fa.write_text(json.dumps({**base_partial, "username": "PartialA"}), encoding="utf-8")
+    fb.write_text(json.dumps({**base_partial, "username": "PartialB"}), encoding="utf-8")
+
+    import_seller_json(str(fa))
+    import_seller_json(str(fb))
+    import_seller_json(str(fa))
+
+    with get_db() as conn:
+        name = conn.execute("SELECT name FROM sellers WHERE id=9602").fetchone()[0]
+        summary = SellerSummary.from_db(conn, 9602)
+    assert name == "PartialB"
+    assert summary is not None
+    assert summary.username == "PartialB"
+    assert summary.completeness_status == "partial"
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0), (1, 0, 2)])
+def test_seller_rating_invariant_under_import_order_when_newest_unrated(tmp_path, monkeypatch, order):
+    db_path = tmp_path / f"rating_{''.join(map(str, order))}.sqlite3"
+    data_dir = tmp_path / f"data_{''.join(map(str, order))}"
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(db_path))
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(data_dir))
+    init_db()
+
+    snaps = [
+        ("r1.json", {"username": "OldRated", "rating": 4.1, "collected_at": "2026-01-01T10:00:00Z"}),
+        ("r2.json", {"username": "MidRated", "rating": 4.9, "collected_at": "2026-01-02T10:00:00Z"}),
+        ("r3.json", {"username": "NewUnrated", "rating": None, "collected_at": "2026-01-03T10:00:00Z"}),
+    ]
+    paths = []
+    for fname, overrides in snaps:
+        payload = {
+            "schema_version": 2,
+            "seller_id": "9603",
+            "currency": "RUB",
+            "categories": {},
+            **overrides,
+        }
+        p = tmp_path / f"{''.join(map(str, order))}_{fname}"
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        paths.append(p)
+
+    for idx in order:
+        import_seller_json(str(paths[idx]))
+
+    with get_db() as conn:
+        row = conn.execute("SELECT name, rating FROM sellers WHERE id=9603").fetchone()
+    assert row is not None
+    assert row["name"] == "NewUnrated"
+    assert row["rating"] == 4.9
+
+
+@pytest.mark.parametrize("order", [("P", "A", "B"), ("P", "B", "A"), ("A", "B", "P")])
+def test_lot_is_active_invariant_with_profile_and_json_permutations(tmp_path, monkeypatch, order):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from funpay_analytics.harvest.profile_harvester import import_profile_from_file
+
+    tag = "".join(order)
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(tmp_path / f"lots_{tag}.sqlite3"))
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path / f"lots_data_{tag}"))
+    init_db()
+
+    prof_file = tmp_path / f"p_{tag}.html"
+    prof_file.write_text("<html><body></body></html>", encoding="utf-8")
+    parsed_prof = SimpleNamespace(
+        user_id=9604,
+        username="Prof9604",
+        status_text="Online",
+        registration_date_text="Reg",
+        rating=SimpleNamespace(stars=4.7, reviews_amount=5),
+        offers={},
+    )
+
+    lot10 = {"id": "10", "section": "Steam", "text": "Lot 10", "price": 100.0}
+    lot11 = {"id": "11", "section": "Steam", "text": "Lot 11", "price": 100.0}
+    fa = tmp_path / f"a_{tag}.json"
+    fb = tmp_path / f"b_{tag}.json"
+    fa.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "seller_id": "9604",
+                "username": "JsonA",
+                "currency": "RUB",
+                "collected_at": "2026-01-01T10:00:00Z",
+                "categories": {"Steam": {"reviews": [], "candidate_lots": [lot10, lot11]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    fb.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "seller_id": "9604",
+                "username": "JsonB",
+                "currency": "RUB",
+                "collected_at": "2026-01-02T10:00:00Z",
+                "categories": {"Steam": {"reviews": [], "candidate_lots": [lot10]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for step in order:
+        if step == "P":
+            with patch("funpay_analytics.harvest.profile_harvester.ProfilePageParser") as mp:
+                mp.return_value.parse.return_value = parsed_prof
+                import_profile_from_file(str(prof_file), observed_at="2025-12-31T10:00:00Z")
+        elif step == "A":
+            import_seller_json(str(fa))
+        else:
+            import_seller_json(str(fb))
+
+    with get_db() as conn:
+        active_map = {
+            row["id"]: row["is_active"]
+            for row in conn.execute("SELECT id, is_active FROM lots WHERE seller_id=9604")
+        }
+    assert active_map == {10: 1, 11: 1}
+
+
+@pytest.mark.parametrize("order", [("A", "P", "B"), ("A", "B", "P"), ("P", "B", "A")])
+def test_lot_is_active_invariant_when_profile_newer_than_candidate_absent(tmp_path, monkeypatch, order):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from funpay_analytics.harvest.profile_harvester import import_profile_from_file
+
+    tag = "mid_" + "".join(order)
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(tmp_path / f"lots_{tag}.sqlite3"))
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path / f"lots_data_{tag}"))
+    init_db()
+
+    prof_file = tmp_path / f"p_{tag}.html"
+    prof_file.write_text("<html><body></body></html>", encoding="utf-8")
+    parsed_prof = SimpleNamespace(
+        user_id=9605,
+        username="Prof9605",
+        status_text="Online",
+        registration_date_text="Reg",
+        rating=None,
+        offers={
+            "game": {
+                1: [
+                    SimpleNamespace(
+                        id="10",
+                        title="Lot 10",
+                        price=SimpleNamespace(value=100),
+                        raw_source=None,
+                        auto_delivery=False,
+                    )
+                ]
+            }
+        },
+    )
+
+    lot10 = {"id": "10", "section": "Steam", "text": "Lot 10", "price": 100.0}
+    lot11 = {"id": "11", "section": "Steam", "text": "Lot 11", "price": 100.0}
+    fa = tmp_path / f"a_{tag}.json"
+    fb = tmp_path / f"b_{tag}.json"
+    fa.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "seller_id": "9605",
+                "username": "JsonA",
+                "currency": "RUB",
+                "collected_at": "2026-01-01T10:00:00Z",
+                "categories": {"Steam": {"reviews": [], "candidate_lots": [lot10, lot11]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    fb.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "seller_id": "9605",
+                "username": "JsonB",
+                "currency": "RUB",
+                "collected_at": "2026-01-03T10:00:00Z",
+                "categories": {"Steam": {"reviews": [], "candidate_lots": [lot10]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for step in order:
+        if step == "P":
+            with patch("funpay_analytics.harvest.profile_harvester.ProfilePageParser") as mp:
+                mp.return_value.parse.return_value = parsed_prof
+                import_profile_from_file(str(prof_file), observed_at="2026-01-02T10:00:00Z")
+        elif step == "A":
+            import_seller_json(str(fa))
+        else:
+            import_seller_json(str(fb))
+
+    with get_db() as conn:
+        active_map = {
+            row["id"]: row["is_active"]
+            for row in conn.execute("SELECT id, is_active FROM lots WHERE seller_id=9605")
+        }
+    assert active_map == {10: 1, 11: 0}

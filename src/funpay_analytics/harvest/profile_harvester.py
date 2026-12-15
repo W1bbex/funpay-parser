@@ -10,6 +10,10 @@ from urllib.parse import parse_qs, urlparse
 from bs4 import BeautifulSoup
 from funpayparsers.parsers import ProfilePageParser
 from funpay_analytics.core.snapshot_time import parse_snapshot_time, snapshot_time_key
+from funpay_analytics.harvest._projection import (
+    compute_seller_projection_state,
+    recompute_seller_lots_active,
+)
 from funpay_analytics.storage.db import get_db
 from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_snapshot_with_status
 
@@ -221,7 +225,37 @@ def import_profile_from_file(
                         observed_dt = parsed_existing_dt
                         observed_at_utc = observed_dt.isoformat()
 
-                snap_metadata = json.dumps({"observed_at": observed_at_utc, "imported_at": imported_at_utc})
+                username = profile_data.username
+                status = profile_data.status_text
+                reg_date_text = profile_data.registration_date_text
+
+                rating = profile_data.rating.stars if (profile_data.rating and profile_data.rating.stars is not None) else None
+                reviews_count = profile_data.rating.reviews_amount if profile_data.rating else 0
+                disabled_lot_ids = sorted(
+                    int(lid) for lid, info in parsed_lots.items() if int(info["is_active"]) == 0
+                )
+
+                snap_meta_dict: dict[str, object] = {
+                    "observed_at": observed_at_utc,
+                    "imported_at": imported_at_utc,
+                    "reviews_count": reviews_count,
+                    "skipped_offers_count": skipped_offers_count,
+                }
+                if rating is not None:
+                    snap_meta_dict["rating"] = float(rating)
+                if disabled_lot_ids:
+                    snap_meta_dict["disabled_lot_ids"] = disabled_lot_ids
+                snap_metadata = json.dumps(snap_meta_dict)
+
+                pre_existing_lots = {
+                    int(r[0]): int(r[1])
+                    for r in cursor.execute(
+                        "SELECT id, is_active FROM lots WHERE seller_id = ?",
+                        (seller_id,),
+                    ).fetchall()
+                }
+                cursor.execute("SELECT last_seen_at, reviews_count, rating FROM sellers WHERE id=?", (seller_id,))
+                existing_seller = cursor.fetchone()
 
                 cursor.execute('''
                     INSERT INTO raw_snapshots (source_type, external_id, seller_id, content_sha256, compressed_path, parser_status, parser_version, fetched_at_utc, metadata_json)
@@ -252,98 +286,40 @@ def import_profile_from_file(
                     raise RuntimeError(f"Не удалось получить ID сохраненного raw_snapshot для {seller_id}")
                 snapshot_id = row[0]
 
-                username = profile_data.username
-                status = profile_data.status_text
-                reg_date_text = profile_data.registration_date_text
+                existing_last_seen = existing_seller[0] if existing_seller is not None else None
+                proj = compute_seller_projection_state(
+                    cursor,
+                    seller_id,
+                    snapshot_id,
+                    existing_last_seen,
+                )
 
-                rating = profile_data.rating.stars if (profile_data.rating and profile_data.rating.stars is not None) else None
-                reviews_count = profile_data.rating.reviews_amount if profile_data.rating else 0
-
-                this_key = snapshot_time_key(observed_at_utc) or observed_at_utc
-                cursor.execute("SELECT last_seen_at FROM sellers WHERE id=?", (seller_id,))
-                existing_seller = cursor.fetchone()
-                should_update_current_state = True
                 if existing_seller is None:
                     cursor.execute('''
                         INSERT INTO sellers (id, name, status, registered_at, rating, reviews_count, last_seen_at)
                         VALUES (?, ?, ?, ?, ?, ?, ?)
                     ''', (seller_id, username, status, reg_date_text, rating, reviews_count, observed_at_utc))
                 else:
-                    # Check against any newer profile snapshot (including equal-timestamp with higher id)
-                    cursor.execute(
-                        """
-                        SELECT rs.id,
-                               COALESCE(
-                                   snapshot_time_key(rs.fetched_at_utc),
-                                   snapshot_time_key(rs.created_at_utc)
-                               ) AS time_k
-                        FROM raw_snapshots rs
-                        WHERE rs.seller_id = ? AND rs.source_type = 'profile' AND rs.parser_status = 'success'
-                        ORDER BY time_k DESC, rs.id DESC
-                        LIMIT 1
-                        """,
-                        (seller_id,),
+                    next_reviews_count = (
+                        proj.resolved_reviews_count
+                        if proj.resolved_reviews_count is not None
+                        else existing_seller[1]
                     )
-                    latest_profile = cursor.fetchone()
-                    if latest_profile is not None and latest_profile[1] is not None:
-                        if (str(latest_profile[1]), int(latest_profile[0])) > (this_key, int(snapshot_id)):
-                            should_update_current_state = False
-
-                    # Check against complete non-incomplete snapshots (or manual seller rows without snapshots)
-                    if should_update_current_state:
-                        cursor.execute(
-                            """
-                            SELECT rs.id,
-                                   COALESCE(
-                                       snapshot_time_key(CASE WHEN json_valid(rs.metadata_json) THEN json_extract(rs.metadata_json, '$.collected_at') END),
-                                       snapshot_time_key(rs.fetched_at_utc),
-                                       snapshot_time_key(rs.created_at_utc)
-                                   ) AS time_k
-                            FROM raw_snapshots rs
-                            WHERE rs.seller_id = ?
-                              AND rs.source_type IN ('seller_snapshot_v2', 'reviews')
-                              AND rs.parser_status = 'success'
-                            ORDER BY time_k DESC, rs.id DESC
-                            LIMIT 1
-                            """,
-                            (seller_id,),
-                        )
-                        latest_complete_json = cursor.fetchone()
-                        if latest_complete_json is not None and latest_complete_json[1] is not None:
-                            if str(latest_complete_json[1]) > this_key:
-                                should_update_current_state = False
-
-                        # Also honor direct sellers.last_seen_at if no incomplete snapshot explains it
-                        existing_last_seen = existing_seller[0]
-                        if should_update_current_state and isinstance(existing_last_seen, str) and existing_last_seen.strip():
-                            old_dt = parse_snapshot_time(existing_last_seen)
-                            if old_dt is not None and observed_dt < old_dt:
-                                old_key = snapshot_time_key(existing_last_seen)
-                                has_incomplete_at_old_key = cursor.execute(
-                                    """
-                                    SELECT 1 FROM raw_snapshots rs
-                                    WHERE rs.seller_id = ?
-                                      AND rs.parser_status IN ('partial', 'limited')
-                                      AND COALESCE(
-                                          snapshot_time_key(CASE WHEN json_valid(rs.metadata_json) THEN json_extract(rs.metadata_json, '$.collected_at') END),
-                                          snapshot_time_key(rs.fetched_at_utc),
-                                          snapshot_time_key(rs.created_at_utc)
-                                      ) = ?
-                                    LIMIT 1
-                                    """,
-                                    (seller_id, old_key),
-                                ).fetchone() is not None
-                                if not has_incomplete_at_old_key:
-                                    should_update_current_state = False
-
-                    if should_update_current_state:
+                    next_rating = (
+                        proj.resolved_rating
+                        if proj.resolved_rating is not None
+                        else existing_seller[2]
+                    )
+                    if proj.should_update_identity:
                         cursor.execute('''
                             UPDATE sellers SET name=?, status=?, registered_at=?, rating=?, reviews_count=?, last_seen_at=?
                             WHERE id=?
-                        ''', (username, status, reg_date_text, rating, reviews_count, observed_at_utc, seller_id))
-
-                if should_update_current_state and skipped_offers_count == 0:
-                    cursor.execute('UPDATE lots SET is_active=0 WHERE seller_id=?', (seller_id,))
+                        ''', (username, status, reg_date_text, next_rating, next_reviews_count, observed_at_utc, seller_id))
+                    elif next_rating != existing_seller[2] or next_reviews_count != existing_seller[1]:
+                        cursor.execute(
+                            "UPDATE sellers SET rating=?, reviews_count=? WHERE id=?",
+                            (next_rating, next_reviews_count, seller_id),
+                        )
 
                 if parsed_lots:
                     lot_ids = list(parsed_lots.keys())
@@ -365,12 +341,11 @@ def import_profile_from_file(
                                 f"Конфликт владельца: лот {lot_id} уже принадлежит продавцу {existing_owner}"
                             )
 
-                    if should_update_current_state:
+                    if proj.should_update_identity:
                         cursor.executemany('''
                             INSERT INTO lots (id, seller_id, category_id, is_active)
                             VALUES (?, ?, ?, ?)
                             ON CONFLICT(id) DO UPDATE SET
-                                is_active=excluded.is_active,
                                 category_id=excluded.category_id,
                                 seller_id=excluded.seller_id
                         ''', [
@@ -420,6 +395,13 @@ def import_profile_from_file(
                         )
                         for lot_id in lot_ids
                     ])
+
+                recompute_seller_lots_active(
+                    cursor,
+                    seller_id,
+                    manual_anchor_key=proj.manual_anchor_key,
+                    pre_existing_lots=pre_existing_lots,
+                )
 
                 conn.commit()
                 return seller_id, len(parsed_lots)

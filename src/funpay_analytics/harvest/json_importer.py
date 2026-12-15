@@ -5,6 +5,10 @@ from datetime import datetime, timezone
 from funpay_analytics.core import logger, to_price_minor
 from funpay_analytics.core.seller_report import normalize_report_status
 from funpay_analytics.core.snapshot_time import parse_snapshot_time, snapshot_time_key
+from funpay_analytics.harvest._projection import (
+    compute_seller_projection_state,
+    recompute_seller_lots_active,
+)
 from funpay_analytics.models import CandidateLotDict
 from funpay_analytics.storage.db import get_db
 from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_snapshot_with_status
@@ -238,6 +242,8 @@ def import_seller_json(file_path):
             "is_complete": is_complete,
             "total_reviews": reviews_count,
         }
+        if seller_rating is not None:
+            meta_payload["rating"] = seller_rating
         if is_partial:
             meta_payload["is_partial"] = True
         if truncated_by_limit:
@@ -271,6 +277,16 @@ def import_seller_json(file_path):
                         collected_at = effective_time.isoformat()
                         meta_payload["collected_at"] = collected_at
 
+                pre_existing_lots = {
+                    int(r[0]): int(r[1])
+                    for r in cursor.execute(
+                        "SELECT id, is_active FROM lots WHERE seller_id = ?",
+                        (seller_id,),
+                    ).fetchall()
+                }
+                cursor.execute("SELECT last_seen_at, reviews_count, rating FROM sellers WHERE id=?", (seller_id,))
+                existing_seller = cursor.fetchone()
+
                 # Запись в raw_snapshots
                 cursor.execute('''
                     INSERT INTO raw_snapshots (source_type, external_id, seller_id, content_sha256, compressed_path, parser_status, parser_version, metadata_json)
@@ -290,130 +306,39 @@ def import_seller_json(file_path):
                     raise Exception("Не удалось получить ID raw_snapshot")
                 snapshot_id = snapshot_row[0]
 
-                # Обновление продавца (только если снимок не старше текущего last_seen_at / профиля)
-                this_key = snapshot_time_key(collected_at) or collected_at
-                cursor.execute(
-                    """
-                    SELECT rs.id,
-                           COALESCE(
-                               snapshot_time_key(rs.fetched_at_utc),
-                               snapshot_time_key(rs.created_at_utc)
-                           ) AS time_k
-                    FROM raw_snapshots rs
-                    WHERE rs.seller_id = ? AND rs.source_type = 'profile' AND rs.parser_status = 'success'
-                    ORDER BY time_k DESC, rs.id DESC
-                    LIMIT 1
-                    """,
-                    (seller_id,),
-                )
-                latest_profile_row = cursor.fetchone()
-                has_newer_profile = bool(
-                    latest_profile_row is not None
-                    and latest_profile_row[1] is not None
-                    and str(latest_profile_row[1]) > this_key
+                existing_last_seen = existing_seller[0] if existing_seller is not None else None
+                proj = compute_seller_projection_state(
+                    cursor,
+                    seller_id,
+                    snapshot_id,
+                    existing_last_seen,
                 )
 
-                cursor.execute("SELECT last_seen_at, reviews_count FROM sellers WHERE id=?", (seller_id,))
-                existing_seller = cursor.fetchone()
-                should_update_seller = True
                 if existing_seller is None:
                     cursor.execute(
                         "INSERT INTO sellers (id, name, rating, reviews_count, last_seen_at) VALUES (?, ?, ?, ?, ?)",
                         (seller_id, username, seller_rating, reviews_count, collected_at),
                     )
                 else:
-                    existing_last_seen = existing_seller[0]
-                    new_dt = parse_snapshot_time(collected_at)
-
-                    if isinstance(existing_last_seen, str) and existing_last_seen.strip():
-                        old_dt = parse_snapshot_time(existing_last_seen)
-                        if new_dt is not None and old_dt is not None:
-                            should_update_seller = new_dt >= old_dt
-                        else:
-                            should_update_seller = collected_at >= existing_last_seen.strip()
-
-                    if should_update_seller:
-                        latest_same_source = cursor.execute(
-                            """
-                            SELECT rs.id,
-                                   COALESCE(
-                                       snapshot_time_key(CASE WHEN json_valid(rs.metadata_json) THEN json_extract(rs.metadata_json, '$.collected_at') END),
-                                       snapshot_time_key(rs.fetched_at_utc),
-                                       snapshot_time_key(rs.created_at_utc)
-                                   ) AS time_k
-                            FROM raw_snapshots rs
-                            WHERE rs.seller_id = ?
-                              AND rs.source_type IN ('seller_snapshot_v2', 'profile')
-                              AND rs.parser_status = 'success'
-                            ORDER BY time_k DESC, rs.id DESC
-                            LIMIT 1
-                            """,
-                            (seller_id,),
-                        ).fetchone()
-                        if latest_same_source is not None and latest_same_source[1] is not None:
-                            if (str(latest_same_source[1]), int(latest_same_source[0])) > (this_key, int(snapshot_id)):
-                                should_update_seller = False
-
-                    if should_update_seller and has_newer_profile:
-                        should_update_seller = False
-
-                    if not is_complete:
-                        has_complete_snapshot = (
-                            cursor.execute(
-                                """
-                                SELECT 1 FROM raw_snapshots
-                                WHERE seller_id = ?
-                                  AND source_type IN ('seller_snapshot_v2', 'reviews', 'profile')
-                                  AND parser_status = 'success'
-                                LIMIT 1
-                                """,
-                                (seller_id,),
-                            ).fetchone()
-                            is not None
-                        )
-                        if has_complete_snapshot:
-                            should_update_seller = False
-
-                    # Permutation-invariant reviews_count derived from the top-ranked snapshot
-                    top_rev_snap = cursor.execute(
-                        """
-                        SELECT CASE WHEN json_valid(rs.metadata_json) THEN json_extract(rs.metadata_json, '$.total_reviews') END,
-                               (SELECT COUNT(*) FROM reviews r WHERE r.raw_snapshot_id = rs.id)
-                        FROM raw_snapshots rs
-                        WHERE rs.seller_id = ?
-                          AND rs.source_type IN ('seller_snapshot_v2', 'reviews')
-                          AND rs.parser_status IN ('success', 'partial', 'limited')
-                        ORDER BY CASE
-                                     WHEN rs.parser_status = 'success' THEN 2
-                                     ELSE 0
-                                 END DESC,
-                                 COALESCE(
-                                     snapshot_time_key(CASE WHEN json_valid(rs.metadata_json) THEN json_extract(rs.metadata_json, '$.collected_at') END),
-                                     snapshot_time_key(rs.fetched_at_utc),
-                                     snapshot_time_key(rs.created_at_utc)
-                                 ) DESC,
-                                 rs.id DESC
-                        LIMIT 1
-                        """,
-                        (seller_id,),
-                    ).fetchone()
-                    next_reviews_count = existing_seller[1]
-                    if top_rev_snap is not None and not has_newer_profile:
-                        meta_total = top_rev_snap[0]
-                        if type(meta_total) is int and meta_total >= 0:
-                            next_reviews_count = meta_total
-                        else:
-                            next_reviews_count = int(top_rev_snap[1])
-
-                    if should_update_seller:
+                    next_reviews_count = (
+                        proj.resolved_reviews_count
+                        if proj.resolved_reviews_count is not None
+                        else existing_seller[1]
+                    )
+                    next_rating = (
+                        proj.resolved_rating
+                        if proj.resolved_rating is not None
+                        else existing_seller[2]
+                    )
+                    if proj.should_update_identity:
                         cursor.execute(
-                            "UPDATE sellers SET name=?, rating=COALESCE(?, rating), reviews_count=?, last_seen_at=? WHERE id=?",
-                            (username, seller_rating, next_reviews_count, collected_at, seller_id),
+                            "UPDATE sellers SET name=?, rating=?, reviews_count=?, last_seen_at=? WHERE id=?",
+                            (username, next_rating, next_reviews_count, collected_at, seller_id),
                         )
-                    elif next_reviews_count != existing_seller[1] and top_rev_snap is not None and not has_newer_profile:
+                    elif next_rating != existing_seller[2] or next_reviews_count != existing_seller[1]:
                         cursor.execute(
-                            "UPDATE sellers SET reviews_count=? WHERE id=?",
-                            (next_reviews_count, seller_id),
+                            "UPDATE sellers SET rating=?, reviews_count=? WHERE id=?",
+                            (next_rating, next_reviews_count, seller_id),
                         )
 
                 # Проверка владельцев лотов батчами и вставка уникальных лотов
@@ -437,25 +362,14 @@ def import_seller_json(file_path):
                                 f"Конфликт владельца: лот {lot_id} уже принадлежит продавцу {existing_owner}"
                             )
 
-                    if existing_seller is None or should_update_seller:
-                        cursor.executemany(
-                            '''
-                            INSERT INTO lots (id, seller_id, is_active)
-                            VALUES (?, ?, 1)
-                            ON CONFLICT(id) DO UPDATE SET is_active=1, seller_id=excluded.seller_id
-                            ''',
-                            [(lot_id, seller_id) for lot_id in lot_ids],
-                        )
-                    else:
-                        new_lot_default_active = 0 if (has_newer_profile or latest_profile_row is not None) else 1
-                        cursor.executemany(
-                            '''
-                            INSERT INTO lots (id, seller_id, is_active)
-                            VALUES (?, ?, ?)
-                            ON CONFLICT(id) DO UPDATE SET seller_id=COALESCE(lots.seller_id, excluded.seller_id)
-                            ''',
-                            [(lot_id, seller_id, new_lot_default_active) for lot_id in lot_ids],
-                        )
+                    cursor.executemany(
+                        '''
+                        INSERT INTO lots (id, seller_id, is_active)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET seller_id=COALESCE(lots.seller_id, excluded.seller_id)
+                        ''',
+                        [(lot_id, seller_id, 0 if proj.manual_anchor_key is not None else 1) for lot_id in lot_ids],
+                    )
 
                     cursor.executemany(
                         '''
@@ -527,6 +441,13 @@ def import_seller_json(file_path):
                             for index, rev in enumerate(parsed_reviews)
                         ],
                     )
+
+                recompute_seller_lots_active(
+                    cursor,
+                    seller_id,
+                    manual_anchor_key=proj.manual_anchor_key,
+                    pre_existing_lots=pre_existing_lots,
+                )
 
                 conn.commit()
                 return snapshot_id
