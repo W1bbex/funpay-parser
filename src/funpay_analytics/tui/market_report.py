@@ -8,8 +8,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from funpay_analytics.core import parse_price
-from funpay_analytics.core.money import sum_review_prices_minor
+from funpay_analytics.core.money import sum_review_prices_minor, to_price_minor
 from funpay_analytics.core.seller_report import report_completeness, seller_id_key
 from funpay_analytics.core.snapshot_time import parse_snapshot_time
 from funpay_analytics.tui.console import FP_BLUE, FP_WHITE, console
@@ -23,11 +22,33 @@ def _extract_seller_row_id(row: dict[str, Any]) -> str | None:
 
 
 def _report_freshness_key(row: dict[str, Any]) -> tuple[int, datetime]:
-    is_complete_rank = 1 if report_completeness(row) == "complete" else 0
+    comp = report_completeness(row)
+    comp_rank = 2 if comp == "complete" else (0 if comp == "failed" else 1)
     dt = parse_snapshot_time(row.get("collected_at"))
     if dt is None:
         dt = datetime.min.replace(tzinfo=timezone.utc)
-    return is_complete_rank, dt
+    return comp_rank, dt
+
+
+def _parse_rub_amount(value: Any) -> float:
+    return to_price_minor(value, expected_currency="RUB") / 100
+
+
+def _check_explicit_rub_amounts(row: dict[str, Any]) -> str | None:
+    values: list[Any] = []
+    if row.get("total_earned") is not None:
+        values.append(row.get("total_earned"))
+    cats = row.get("categories")
+    if isinstance(cats, dict):
+        for category in cats.values():
+            if isinstance(category, dict) and category.get("earned") is not None:
+                values.append(category.get("earned"))
+    for val in values:
+        try:
+            to_price_minor(val, expected_currency="RUB")
+        except ValueError as exc:
+            return "currency" if "Несовместимая валюта" in str(exc) else "invalid"
+    return None
 
 
 def show_market_analytics(base_dir: Path) -> None:
@@ -57,11 +78,15 @@ def show_market_analytics(base_dir: Path) -> None:
     legacy_rows: list[dict[str, Any]] = []
     skipped_unsupported_currency = 0
     skipped_invalid_rows = 0
+    skipped_failed_rows = 0
     total_dict_rows = 0
 
     for row in data:
         if not isinstance(row, dict):
             skipped_invalid_rows += 1
+            continue
+        if report_completeness(row) == "failed":
+            skipped_failed_rows += 1
             continue
         raw_curr = row.get("currency")
         if isinstance(raw_curr, str) and raw_curr.strip():
@@ -74,6 +99,13 @@ def show_market_analytics(base_dir: Path) -> None:
         if row.get("categories") is not None and not isinstance(row.get("categories"), dict):
             skipped_invalid_rows += 1
             continue
+        amount_err = _check_explicit_rub_amounts(row)
+        if amount_err == "currency":
+            skipped_unsupported_currency += 1
+            continue
+        if amount_err == "invalid":
+            skipped_invalid_rows += 1
+            continue
 
         total_dict_rows += 1
         uid = _extract_seller_row_id(row)
@@ -84,6 +116,8 @@ def show_market_analytics(base_dir: Path) -> None:
 
     if skipped_invalid_rows:
         console.print(f"[yellow]В сводке пропущено некорректных записей: {skipped_invalid_rows}.[/yellow]")
+    if skipped_failed_rows:
+        console.print(f"[yellow]Пропущено неуспешных отчётов: {skipped_failed_rows}.[/yellow]")
     if skipped_unsupported_currency:
         console.print(
             f"[yellow]Пропущено отчётов с неподдерживаемой валютой (не RUB): {skipped_unsupported_currency}.[/yellow]"
@@ -154,7 +188,7 @@ def _aggregate_rows(rows: list[dict[str, Any]]) -> tuple[int, float, dict[str, d
 
             has_explicit_earned = "earned" in category and category.get("earned") is not None
             if has_explicit_earned:
-                earned = parse_price(category.get("earned"))
+                earned = _parse_rub_amount(category.get("earned"))
                 has_review_data = True
             elif reviews_list is not None:
                 earned = sum_review_prices_minor(reviews_list) / 100
@@ -179,5 +213,5 @@ def _aggregate_rows(rows: list[dict[str, Any]]) -> tuple[int, float, dict[str, d
             total_reviews += row_cat_reviews
 
         stored_total = row.get("total_earned")
-        total_earned += calculated if has_review_data or stored_total is None else parse_price(stored_total)
+        total_earned += calculated if has_review_data or stored_total is None else _parse_rub_amount(stored_total)
     return total_reviews, total_earned, categories

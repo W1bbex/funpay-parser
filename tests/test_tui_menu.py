@@ -345,3 +345,61 @@ def test_market_report_handles_legacy_ids_empty_categories_and_foreign_currency(
     assert "Полные выборки: 2 продавцов · 2 отзывов" in rendered
     assert "Оцененный суммарный оборот: 900.00 RUB" in rendered
     assert "Пропущено отчётов с неподдерживаемой валютой" in rendered
+
+
+def test_market_report_newer_failed_does_not_hide_usable_partial(tmp_path, monkeypatch):
+    (tmp_path / "market_report_v2.json").write_text(
+        json.dumps([
+            {
+                "seller_id": 42,
+                "status": "partial",
+                "pagination_truncated": True,
+                "collected_at": "2026-01-01T10:00:00Z",
+                "total_reviews": 1,
+                "categories": {"Keys": {"reviews": [{"price": 350.0}]}},
+            },
+            {
+                "seller_id": 42,
+                "status": "failed",
+                "collected_at": "2026-01-02T10:00:00Z",
+                "total_reviews": 0,
+                "categories": {},
+            },
+        ]),
+        encoding="utf-8",
+    )
+    out = StringIO()
+    monkeypatch.setattr(market_report, "console", Console(file=out, width=160, color_system=None))
+    monkeypatch.setattr("builtins.input", lambda *_: "")
+    market_report.show_market_analytics(tmp_path)
+    rendered = out.getvalue()
+    assert "Неполные выборки: 1 продавцов · 1 отзывов · 350.00 RUB" in rendered
+    assert "Пропущено неуспешных отчётов: 1" in rendered
+
+
+def test_market_report_rejects_foreign_currency_in_explicit_earned_and_total_earned(tmp_path, monkeypatch):
+    import pytest
+
+    (tmp_path / "market_report_v2.json").write_text(
+        json.dumps([
+            {"seller_id": 1, "total_reviews": 1, "categories": {"Keys": {"count": 1, "earned": "100 ₽"}}},
+            {"seller_id": 2, "currency": "RUB", "total_reviews": 1, "categories": {"Keys": {"count": 1, "earned": "500 USD"}}},
+            {"seller_id": 3, "currency": "RUB", "total_reviews": 1, "total_earned": "700 $", "categories": {}},
+            {"seller_id": 4, "total_reviews": 1, "categories": {"Keys": {"count": 1, "earned": "not-a-price"}}},
+        ]),
+        encoding="utf-8",
+    )
+    out = StringIO()
+    monkeypatch.setattr(market_report, "console", Console(file=out, width=160, color_system=None))
+    monkeypatch.setattr("builtins.input", lambda *_: "")
+    market_report.show_market_analytics(tmp_path)
+    rendered = out.getvalue()
+    assert "Полные выборки: 1 продавцов · 1 отзывов" in rendered
+    assert "Оцененный суммарный оборот: 100.00 RUB" in rendered
+    assert "500.00" not in rendered
+    assert "700.00" not in rendered
+    assert "Пропущено отчётов с неподдерживаемой валютой (не RUB): 2" in rendered
+    assert "В сводке пропущено некорректных записей: 1" in rendered
+
+    with pytest.raises(ValueError, match="Несовместимая валюта"):
+        market_report._aggregate_rows([{"categories": {"Keys": {"earned": "100 USD"}}}])
