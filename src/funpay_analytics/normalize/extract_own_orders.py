@@ -56,28 +56,32 @@ def _extract_mhtml_html(file_path):
 
     start_param = msg.get_param("start")
     start_cid = start_param.strip().strip("<>") if isinstance(start_param, str) else None
+    if start_cid == "":
+        start_cid = None
 
-    html_parts: list[tuple[str | None, str]] = []
+    raw_html_parts: list[tuple[str | None, bytes, str | None]] = []
     for part in msg.walk():
         if part.get_content_type() == 'text/html':
             payload = part.get_payload(decode=True)
             if isinstance(payload, (bytes, bytearray)):
-                raw_bytes = bytes(payload)
-                charset = part.get_content_charset()
-                decoded_part = _decode_html_bytes(raw_bytes, charset)
                 cid_raw = part.get("Content-ID")
                 cid = cid_raw.strip().strip("<>") if isinstance(cid_raw, str) else None
-                html_parts.append((cid, decoded_part))
+                raw_html_parts.append((cid, bytes(payload), part.get_content_charset()))
 
     html_part = None
-    if html_parts:
-        if start_cid:
-            for cid, decoded_part in html_parts:
+    if raw_html_parts:
+        selected: tuple[bytes, str | None] | None = None
+        if start_cid is not None:
+            for cid, raw_bytes, charset in raw_html_parts:
                 if cid == start_cid:
-                    html_part = decoded_part
+                    selected = (raw_bytes, charset)
                     break
-        if html_part is None:
-            html_part = html_parts[0][1]
+            if selected is None:
+                raise ValueError(f"В MHTML не найдена объявленная корневая часть start={start_cid!r}")
+        else:
+            _, raw_bytes, charset = raw_html_parts[0]
+            selected = (raw_bytes, charset)
+        html_part = _decode_html_bytes(selected[0], selected[1])
 
     if not html_part:
         # Fallback: support plain .html files

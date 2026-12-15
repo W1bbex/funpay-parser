@@ -311,3 +311,48 @@ def test_extract_and_validate_orders_alnum_ids_conflicts_strike_overflow_and_mht
     with get_db() as conn:
         row = conn.execute("SELECT title_raw FROM own_orders WHERE order_id='OKWIN'").fetchone()
     assert row is not None and row[0] == "Товар"
+
+
+def test_mhtml_ignores_undecodable_auxiliary_part_and_rejects_missing_start(tmp_path, monkeypatch):
+    from funpay_analytics.normalize.extract_own_orders import import_orders_with_details
+    from funpay_analytics.storage.db import init_db
+
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(tmp_path / "mhtml_test.sqlite3"))
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path / "mhtml_data"))
+    init_db()
+
+    mhtml_bad_aux = (
+        b'MIME-Version: 1.0\r\n'
+        b'Content-Type: multipart/related; boundary="B2"; start="<main>"\r\n\r\n'
+        b'--B2\r\n'
+        b'Content-Type: text/html; charset="x-unsupported-bogus"\r\n'
+        b'Content-ID: <aux>\r\n\r\n'
+        b'<html><body>\xff\xfe</body></html>\r\n'
+        b'--B2\r\n'
+        b'Content-Type: text/html; charset="utf-8"\r\n'
+        b'Content-ID: <main>\r\n\r\n'
+        b'<html><body><a class="tc-item"><div class="tc-order">#MHTMLOK1</div>'
+        b'<div class="order-desc"><div>RootItem</div><div>Cat</div></div>'
+        b'<div class="tc-price tc-seller-sum">125.00 rub</div></a></body></html>\r\n'
+        b'--B2--\r\n'
+    )
+    ok_path = tmp_path / "aux_bad_charset.mhtml"
+    ok_path.write_bytes(mhtml_bad_aux)
+    res = import_orders_with_details(str(ok_path))
+    assert res.accepted == 1
+
+    mhtml_missing_start = (
+        b'MIME-Version: 1.0\r\n'
+        b'Content-Type: multipart/related; boundary="B3"; start="<missing>"\r\n\r\n'
+        b'--B3\r\n'
+        b'Content-Type: text/html; charset="utf-8"\r\n'
+        b'Content-ID: <other>\r\n\r\n'
+        b'<html><body><a class="tc-item"><div class="tc-order">#OTHER1</div>'
+        b'<div class="order-desc"><div>OtherItem</div><div>Cat</div></div>'
+        b'<div class="tc-price tc-seller-sum">50.00 rub</div></a></body></html>\r\n'
+        b'--B3--\r\n'
+    )
+    missing_path = tmp_path / "missing_start.mhtml"
+    missing_path.write_bytes(mhtml_missing_start)
+    with pytest.raises(ValueError, match="start="):
+        import_orders_with_details(str(missing_path))
