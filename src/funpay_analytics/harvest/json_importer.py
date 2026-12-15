@@ -3,6 +3,7 @@ import math
 from datetime import datetime, timezone
 
 from funpay_analytics.core import logger, to_price_minor
+from funpay_analytics.core.seller_report import normalize_report_status
 from funpay_analytics.core.snapshot_time import parse_snapshot_time, snapshot_time_key
 from funpay_analytics.models import CandidateLotDict
 from funpay_analytics.storage.db import get_db
@@ -57,9 +58,9 @@ def import_seller_json(file_path):
     if "schema_version" in data and (isinstance(data["schema_version"], bool) or data["schema_version"] != 2):
         raise ValueError("Ожидается schema_version == 2")
 
-    raw_status = data.get("status")
-    if isinstance(raw_status, str) and raw_status.strip().lower() in ("failed", "error"):
-        raise ValueError(f"Неуспешный статус отчёта ({raw_status!r}) не может быть импортирован как снимок")
+    norm_status = normalize_report_status(data.get("status"))
+    if norm_status in ("failed", "error"):
+        raise ValueError(f"Неуспешный статус отчёта ({data.get('status')!r}) не может быть импортирован как снимок")
 
     raw_seller_id = data.get("seller_id")
     if raw_seller_id is None or raw_seller_id == "":
@@ -210,8 +211,8 @@ def import_seller_json(file_path):
                 "order_id": order_id,
             })
 
-    is_partial = bool(data.get("pagination_truncated") or data.get("status") == "partial")
-    truncated_by_limit = bool(data.get("truncated_by_limit"))
+    is_partial = bool(data.get("pagination_truncated") or norm_status == "partial")
+    truncated_by_limit = bool(data.get("truncated_by_limit") or norm_status == "limited")
     raw_max_reviews = data.get("max_reviews")
     max_reviews = raw_max_reviews if (type(raw_max_reviews) is int and raw_max_reviews >= 0) else None
     is_complete = not is_partial and not truncated_by_limit

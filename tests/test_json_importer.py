@@ -907,3 +907,40 @@ def test_json_importer_rejects_error_status_persists_meta_and_order_invariant_st
         lot_active = conn.execute("SELECT is_active FROM lots WHERE id=8002").fetchone()[0]
     assert rev_cnt == 5
     assert lot_active == 1
+
+
+@pytest.mark.parametrize("bad_status", ["cancelled", "aborted", "  ", 123, True])
+def test_json_importer_rejects_unknown_status_and_preserves_complete_card(tmp_path, bad_status):
+    from funpay_analytics.core.seller_report import report_completeness
+    from funpay_analytics.models import SellerSummary
+
+    good = get_base_contract()
+    good["seller_id"] = "9601"
+    good["collected_at"] = "2026-04-01T10:00:00Z"
+    good_file = tmp_path / "good_9601.json"
+    good_file.write_text(json.dumps(good), encoding="utf-8")
+    import_seller_json(str(good_file))
+
+    bad = {
+        "schema_version": 2,
+        "seller_id": "9601",
+        "username": "BadStatus",
+        "currency": "RUB",
+        "status": bad_status,
+        "collected_at": "2026-04-02T10:00:00Z",
+        "categories": {},
+    }
+    bad_file = tmp_path / "bad_9601.json"
+    bad_file.write_text(json.dumps(bad), encoding="utf-8")
+
+    assert report_completeness(bad) == "failed"
+    with pytest.raises(ValueError, match="статус"):
+        import_seller_json(str(bad_file))
+
+    with get_db() as conn:
+        summary = SellerSummary.from_db(conn, 9601)
+    assert summary is not None
+    assert summary.is_complete is True
+    assert summary.total_reviews == 3
+    raw_files = list((tmp_path / "data" / "raw" / "seller_snapshot_v2").glob("*.gz"))
+    assert len(raw_files) == 1

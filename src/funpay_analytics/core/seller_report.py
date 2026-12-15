@@ -1,9 +1,33 @@
 from typing import Any
 
 
+_COMPLETE_STATUSES = frozenset({"success", "ok", "complete", "completed"})
+_FAILED_STATUSES = frozenset({"failed", "error"})
+_KNOWN_STATUSES = _COMPLETE_STATUSES | _FAILED_STATUSES | frozenset({"partial", "limited"})
+
+
+def normalize_report_status(value: object) -> str | None:
+    """Validates and normalizes an optional JSON report `status` field.
+
+    Returns ``None`` when omitted, or one of the known lowercase status tokens.
+    Raises ``ValueError`` for non-string, blank, or unknown status strings.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"Некорректный статус отчёта: {value!r}")
+    norm = value.strip().lower()
+    if norm not in _KNOWN_STATUSES:
+        raise ValueError(f"Неизвестный статус отчёта ({value!r}) не может быть принят")
+    return norm
+
+
 def report_completeness(payload: dict[str, Any]) -> str:
-    status = str(payload.get("status") or "").strip().lower()
-    if status in ("failed", "error"):
+    try:
+        status = normalize_report_status(payload.get("status"))
+    except ValueError:
+        return "failed"
+    if status in _FAILED_STATUSES:
         return "failed"
     if payload.get("pagination_truncated") or status == "partial":
         return "partial"
