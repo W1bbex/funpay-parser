@@ -421,7 +421,7 @@ async def parse_profile(
         categories_reviews, total_reviews = review_res
         pagination_truncated = False
 
-    categories = match_and_filter_lots(all_active_lots, categories_reviews)
+    categories = await asyncio.to_thread(match_and_filter_lots, all_active_lots, categories_reviews)
 
     logger.success(f"[ID {user_id}] Готово! Собрано отзывов: {total_reviews}.")
 

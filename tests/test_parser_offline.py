@@ -175,8 +175,8 @@ async def run_test_disable_filter(mock_reviews_parser_class):
     mock_batch.user_id = "999"
     mock_batch.next_review_id = None
 
-    # Отзыв 15
-    r1 = MagicMock(); r1.category_str = "Telegram"; r1.order_total.value = 15.0
+    # Отзыв без валидной цены (0.0) отключает фильтр по суммам
+    r1 = MagicMock(); r1.category_str = "Telegram"; r1.order_total.value = 0.0
     r1.date_text = "Месяц назад"; r1.rating = 5; r1.text = "1"; r1.reply = None
 
     mock_batch.reviews = [r1]
@@ -190,6 +190,7 @@ async def run_test_disable_filter(mock_reviews_parser_class):
     cats = res['categories']
     assert "Telegram" in cats
     cat = cats["Telegram"]
+    assert cat["lot_filter_status"] == "unfiltered_no_valid_prices"
 
     lots = cat['candidate_lots']
     ids = [l['id'] for l in lots]
@@ -536,4 +537,86 @@ def test_parse_profile_preserves_nbsp_decimal_rejects_foreign_currency_and_dedup
     session_p2 = MockSession({"https://funpay.com/users/321/": MockResponse(page1)}, [MockResponse(wrong_p2)])
     with patch("funpay_analytics.scraper.client.asyncio.sleep", return_value=None):
         assert asyncio.run(parse_profile(session_p2, "321", reviews_parser_cls=ReviewsParser)) is None
+
+
+def test_match_and_filter_lots_handles_unbucketed_exact_and_mixed_amounts():
+    from funpay_analytics.parser.lot_filter import match_and_filter_lots
+
+    lots = [
+        {"id": "exact", "section": "Steam", "price": 263.45, "text": "Exact"},
+        {"id": "bucket_hit", "section": "Steam", "price": 120.0, "text": "Bucket"},
+        {"id": "over", "section": "Steam", "price": 10301.0, "text": "Overpriced"},
+        {"id": "divisor", "section": "Steam", "price": 5.0, "text": "SmallDivisor"},
+    ]
+
+    only_exact = match_and_filter_lots(lots, {"Steam": [{"price": 263.45, "date": "today"}]})
+    assert [lot["id"] for lot in only_exact["Steam"]["candidate_lots"]] == ["exact"]
+    assert only_exact["Steam"]["lot_filter_status"] == "filtered_exact"
+
+    mixed = match_and_filter_lots(
+        lots,
+        {"Steam": [{"price": 263.45, "date": "today"}, {"price": 100.0, "date": "today"}]},
+    )
+    assert [lot["id"] for lot in mixed["Steam"]["candidate_lots"]] == ["exact", "bucket_hit", "divisor"]
+    assert mixed["Steam"]["lot_filter_status"] == "filtered_mixed"
+
+    exact_divisor = match_and_filter_lots(lots, {"Steam": [{"price": 15.0, "date": "today"}]})
+    assert [lot["id"] for lot in exact_divisor["Steam"]["candidate_lots"]] == ["divisor"]
+    assert exact_divisor["Steam"]["lot_filter_status"] == "filtered_exact"
+
+
+def test_match_and_filter_lots_deduplicates_intervals_and_parse_profile_offloads_to_thread():
+    import time
+    from funpayparsers.parsers.reviews_parser import ReviewsParser
+    from funpay_analytics.parser.lot_filter import match_and_filter_lots
+    from funpay_analytics.scraper.client import parse_profile
+
+    lots = [{"id": str(i), "section": "Steam", "price": 150.0, "text": f"Lot {i}"} for i in range(100)]
+    reviews = [{"price": 100.0, "date": "today"} for _ in range(10_000)]
+
+    t0 = time.perf_counter()
+    result = match_and_filter_lots(lots, {"Steam": reviews})
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5
+    assert len(result["Steam"]["reviews"]) == 10_000
+    assert result["Steam"]["candidate_lots"] == []
+
+    profile_html = """
+    <html><body>
+      <span class="mr4">Seller</span>
+      <div class="reviews-list">
+        <div class="review-container">
+          <div class="review-item-user"><div class="media-user-name"><a href="https://funpay.com/users/1/">B1</a></div><img src="x"/></div>
+          <div class="review-item-date">Сегодня</div>
+          <div class="review-item-text">One</div>
+          <div class="review-item-detail">Steam, 100 ₽</div>
+        </div>
+        <input type="hidden" name="user_id" value="321">
+      </div>
+    </body></html>
+    """
+
+    def slow_filter(all_lots, cats_reviews):
+        time.sleep(0.08)
+        return match_and_filter_lots(all_lots, cats_reviews)
+
+    async def run_concurrent_check():
+        ticks = 0
+
+        async def ticker():
+            nonlocal ticks
+            for _ in range(4):
+                await asyncio.sleep(0.01)
+                ticks += 1
+
+        session = MockSession({"https://funpay.com/users/321/": MockResponse(profile_html)}, [])
+        with patch("funpay_analytics.scraper.client.match_and_filter_lots", side_effect=slow_filter):
+            parse_task = asyncio.create_task(parse_profile(session, "321", reviews_parser_cls=ReviewsParser))
+            ticker_task = asyncio.create_task(ticker())
+            res, _ = await asyncio.gather(parse_task, ticker_task)
+        return res, ticks
+
+    res, ticks = asyncio.run(run_concurrent_check())
+    assert res is not None
+    assert ticks == 4
 

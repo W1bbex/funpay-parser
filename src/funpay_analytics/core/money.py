@@ -101,12 +101,6 @@ def _parse_price_token_and_currency(val: str) -> tuple[str, str | None]:
     return _normalize_numeric_token(match.group("num")), (cur_pre or cur_post)
 
 
-def _clean_price_string(val: str) -> str:
-    """Returns normalized numeric token extracted from a formatted currency string."""
-    cleaned, _ = _parse_price_token_and_currency(val)
-    return cleaned
-
-
 def to_price_minor(price_val: Any, expected_currency: str | None = None) -> int:
     """Safely converts price value (number or formatted currency string) into minor units (kopecks/cents)."""
     if price_val is None:

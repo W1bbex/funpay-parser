@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import math
 import re
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -11,7 +10,20 @@ from bs4 import BeautifulSoup
 from funpay_analytics.core import extract_price_and_currency, logger
 
 
-def get_review_interval(price: float) -> tuple[Decimal, Decimal] | None:
+def _parse_positive_decimal(value: Any) -> Decimal | None:
+    """Converts a numeric value to a positive finite Decimal, or returns None."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    try:
+        val = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not val.is_finite() or val <= 0:
+        return None
+    return val
+
+
+def get_review_interval(price: float | int | Decimal) -> tuple[Decimal, Decimal] | None:
     """Calculates estimation price window for a completed order review.
 
     FunPay masks order totals in review cards by rounding to coarse buckets:
@@ -20,31 +32,40 @@ def get_review_interval(price: float) -> tuple[Decimal, Decimal] | None:
     - 100 boundary: [95, 150) where 10-step buckets switch to 100-step;
     - < 1000 (step 100): +/- 50 window; < 100 (step 10): +/- 5 window.
     """
-    if price <= 0:
+    p = _parse_positive_decimal(price)
+    if p is None:
         return None
-    if price % 1000 == 0 and price >= 2000:
-        p = Decimal(str(price))
-        return (p - Decimal("500"), p + Decimal("500"))
-    elif price == 1000:
+    if p >= Decimal("2000") and p % Decimal("1000") == 0:
+        p_int = Decimal(int(p))
+        return (p_int - Decimal("500"), p_int + Decimal("500"))
+    if p == Decimal("1000"):
         return (Decimal("950"), Decimal("1500"))
-    elif price == 100:
+    if p == Decimal("100"):
         return (Decimal("95"), Decimal("150"))
-    elif price % 100 == 0 and price < 1000:
-        p = Decimal(str(price))
-        return (p - Decimal("50"), p + Decimal("50"))
-    elif price % 10 == 0 and price < 100:
-        p = Decimal(str(price))
-        return (p - Decimal("5"), p + Decimal("5"))
+    if p < Decimal("1000") and p % Decimal("100") == 0:
+        p_int = Decimal(int(p))
+        return (p_int - Decimal("50"), p_int + Decimal("50"))
+    if p < Decimal("100") and p % Decimal("10") == 0:
+        p_int = Decimal(int(p))
+        return (p_int - Decimal("5"), p_int + Decimal("5"))
     return None
 
 
-def is_candidate(lot_price: float, lower: Decimal, upper: Decimal) -> bool:
+def is_candidate(lot_price: float | int | Decimal, lower: Decimal, upper: Decimal) -> bool:
     """Checks whether lot unit price could fulfill an order within [lower, upper]."""
-    if lot_price <= 0:
+    lp = _parse_positive_decimal(lot_price)
+    if lp is None or not lower.is_finite() or not upper.is_finite():
         return False
-    lp = Decimal(str(lot_price))
-    q_min = max(Decimal("1"), Decimal(str(math.ceil(lower / lp))))
+    q_min = max(Decimal("1"), (lower / lp).to_integral_value(rounding=ROUND_CEILING))
     return (lp * q_min) < upper
+
+
+def is_exact_candidate(lot_price: float | int | Decimal, target_price: Decimal) -> bool:
+    """Checks whether lot unit price evenly divides an exact unbucketed review total."""
+    lp = _parse_positive_decimal(lot_price)
+    if lp is None or not target_price.is_finite() or target_price <= 0:
+        return False
+    return target_price >= lp and (target_price % lp) == 0
 
 
 def parse_lot_price_with_currency(price_div: Any) -> tuple[float, str | None]:
@@ -135,10 +156,22 @@ def match_and_filter_lots(all_active_lots: list[dict[str, Any]], categories_revi
     def fold_cat(c: str) -> str:
         return re.sub(r"\s+", " ", c).casefold().strip()
 
+    category_matchers = []
+    for rc in known_review_categories:
+        rc_fold = fold_cat(rc)
+        rc_norm = normalize_cat(rc)
+        punct_re = (
+            re.compile(rf"(?:^|[\s,;/|()\-:]){re.escape(rc_fold)}(?:$|[\s,;/|()\-:])")
+            if rc_fold and rc_norm
+            else None
+        )
+        norm_re = re.compile(rf"(?<!\w){re.escape(rc_norm)}(?!\w)") if rc_norm else None
+        category_matchers.append((rc, rc_fold, punct_re, norm_re))
+
     for lot in all_active_lots:
         sec_raw = lot["section"]
         sec_fold = fold_cat(sec_raw)
-        exact_matches = [rc for rc in known_review_categories if fold_cat(rc) == sec_fold and sec_fold]
+        exact_matches = [rc for rc, rc_fold, _, _ in category_matchers if rc_fold == sec_fold and sec_fold]
         if exact_matches:
             matched_cat = exact_matches[0]
             categories[matched_cat]["candidate_lots"].append(lot)
@@ -146,13 +179,8 @@ def match_and_filter_lots(all_active_lots: list[dict[str, Any]], categories_revi
 
         punct_matches = [
             rc
-            for rc in known_review_categories
-            if fold_cat(rc)
-            and normalize_cat(rc)
-            and re.search(
-                rf"(?:^|[\s,;/|()\-:]){re.escape(fold_cat(rc))}(?:$|[\s,;/|()\-:])",
-                sec_fold,
-            )
+            for rc, _, punct_re, _ in category_matchers
+            if punct_re is not None and punct_re.search(sec_fold)
         ]
         if punct_matches:
             matched_cat = max(punct_matches, key=len)
@@ -160,12 +188,11 @@ def match_and_filter_lots(all_active_lots: list[dict[str, Any]], categories_revi
             continue
 
         sec_norm = normalize_cat(sec_raw)
-        matches = []
-        for rc in known_review_categories:
-            norm_rc = normalize_cat(rc)
-            if norm_rc:
-                if re.search(rf"(?<!\w){re.escape(norm_rc)}(?!\w)", sec_norm):
-                    matches.append(rc)
+        matches = [
+            rc
+            for rc, _, _, norm_re in category_matchers
+            if norm_re is not None and norm_re.search(sec_norm)
+        ]
 
         if matches:
             matched_cat = max(matches, key=len)
@@ -176,24 +203,46 @@ def match_and_filter_lots(all_active_lots: list[dict[str, Any]], categories_revi
         lots = data["candidate_lots"]
         filtered_lots = []
 
-        intervals = []
+        intervals: set[tuple[Decimal, Decimal]] = set()
+        exact_targets: set[Decimal] = set()
         for r in reviews:
-            iv = get_review_interval(r["price"])
+            price_dec = _parse_positive_decimal(r.get("price") if isinstance(r, dict) else None)
+            if price_dec is None:
+                continue
+            iv = get_review_interval(price_dec)
             if iv is not None:
-                intervals.append(iv)
+                intervals.add(iv)
+            else:
+                exact_targets.add(price_dec.normalize())
 
-        if not intervals:
+        if not intervals and not exact_targets:
             filtered_lots = lots.copy()
+            filter_status = "unfiltered_no_valid_prices"
         else:
+            sorted_intervals = sorted(intervals)
+            sorted_exact = sorted(exact_targets)
+            price_cache: dict[Decimal, bool] = {}
             for lot in lots:
-                is_valid = False
-                for lower, upper in intervals:
-                    if is_candidate(lot["price"], lower, upper):
-                        is_valid = True
-                        break
-                if is_valid:
+                lp = _parse_positive_decimal(lot.get("price") if isinstance(lot, dict) else None)
+                if lp is None:
+                    continue
+                matched = price_cache.get(lp)
+                if matched is None:
+                    matched = any(
+                        is_candidate(lp, lower, upper) for lower, upper in sorted_intervals
+                    ) or any(is_exact_candidate(lp, target) for target in sorted_exact)
+                    price_cache[lp] = matched
+                if matched:
                     filtered_lots.append(lot)
 
+            if intervals and exact_targets:
+                filter_status = "filtered_mixed"
+            elif intervals:
+                filter_status = "filtered_buckets"
+            else:
+                filter_status = "filtered_exact"
+
         data["candidate_lots"] = filtered_lots
+        data["lot_filter_status"] = filter_status
 
     return categories
