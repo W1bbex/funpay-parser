@@ -1,6 +1,34 @@
 from __future__ import annotations
 
+import os
+from pathlib import Path
+import secrets
+import shutil
+
 import pytest
+
+
+_AUTO_BASETEMP_KEY = pytest.StashKey[Path]()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Assign an isolated per-process temporary directory unless overridden."""
+    if config.option.basetemp is not None:
+        return
+    unique_dir = Path(config.rootpath) / ".cache" / "pytest_tmp" / f"run_{os.getpid()}_{secrets.token_hex(4)}"
+    unique_dir.mkdir(parents=True, exist_ok=True)
+    config.option.basetemp = str(unique_dir)
+    factory = getattr(config, "_tmp_path_factory", None)
+    if factory is not None and getattr(factory, "_given_basetemp", None) is None and getattr(factory, "_basetemp", None) is None:
+        factory._given_basetemp = unique_dir
+    config.stash[_AUTO_BASETEMP_KEY] = unique_dir
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    """Clean up the per-process temporary directory created in pytest_configure."""
+    unique_dir = config.stash.get(_AUTO_BASETEMP_KEY, None)
+    if isinstance(unique_dir, Path):
+        shutil.rmtree(unique_dir, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)

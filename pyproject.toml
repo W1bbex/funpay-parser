@@ -3,9 +3,9 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "funpay-analytics"
-version = "0.2.0"
-description = "Analytics engine, scraper and financial lake for FunPay marketplace"
+name = "funpay-parser"
+version = "1.0.0"
+description = "FunPay seller scraper and SQLite-first market analytics engine"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -28,7 +28,7 @@ dev = [
 ]
 
 [project.scripts]
-funpay-analytics = "funpay_analytics.cli:main"
+funpay-parser = "funpay_parser.ui.cli:main"
 
 [tool.setuptools]
 include-package-data = true
@@ -37,7 +37,7 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-funpay_analytics = ["storage/migrations/*.sql"]
+funpay_parser = ["py.typed", "storage/migrations/*.sql"]
 
 [tool.ruff]
 target-version = "py310"
@@ -65,7 +65,16 @@ warn_return_any = true
 warn_unused_configs = true
 ignore_missing_imports = true
 check_untyped_defs = true
+warn_redundant_casts = true
 cache_dir = ".cache/mypy"
+
+[[tool.mypy.overrides]]
+module = ["funpay_parser.*"]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+no_implicit_optional = true
+warn_unused_ignores = true
+strict_equality = true
 
 [tool.coverage.run]
 data_file = ".cache/.coverage"

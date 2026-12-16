@@ -27,20 +27,54 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install -r requirements.txt
         pip install -e ".[dev]"
 
     - name: Lint with ruff
       run: |
         ruff check .
+        ruff check --select B,ASYNC src tests main.py
 
     - name: Type check with mypy
       run: |
-        mypy src/ fetch_ids.py main.py parser.py show_seller.py
+        mypy --strict src/funpay_parser
+        mypy src/ main.py
 
     - name: Run test suite
       run: |
-        pytest -q --cov=funpay_analytics --cov-report=term-missing --junitxml=junit.xml
+        pytest -q --cov=funpay_parser --cov-report=term-missing --junitxml=junit.xml
+
+    - name: Non-editable wheel smoke test
+      shell: python
+      run: |
+        import os, sqlite3, subprocess, sys, tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            venv_dir = root / "wheel_venv"
+            subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+            py = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            subprocess.run([str(py), "-m", "pip", "install", "."], check=True)
+            work = root / "work"
+            work.mkdir()
+            user_data = root / "user_data"
+            env = {k: v for k, v in os.environ.items() if not k.startswith("FUNPAY_")}
+            env["LOCALAPPDATA"] = str(user_data)
+            env["XDG_DATA_HOME"] = str(user_data)
+            env["HOME"] = str(root / "home")
+            subprocess.run([str(py), "-m", "funpay_parser", "init-db"], cwd=str(work), env=env, check=True)
+            expected = (
+                (root / "home" / "Library" / "Application Support" / "funpay-parser" / "funpay_parser.sqlite3")
+                if sys.platform == "darwin"
+                else (user_data / "funpay-parser" / "funpay_parser.sqlite3")
+            )
+            assert expected.is_file(), f"Expected wheel DB at {expected}"
+            conn = sqlite3.connect(str(expected))
+            try:
+                versions = [int(r[0]) for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
+            finally:
+                conn.close()
+            assert versions == [1, 2, 3, 4, 5, 6], f"Unexpected migrations: {versions}"
+            assert not (work / "data").exists(), "Wheel install must not write data/ into cwd"
 
     - name: Update test badge in Gist
       if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
