@@ -403,3 +403,98 @@ def test_market_report_rejects_foreign_currency_in_explicit_earned_and_total_ear
 
     with pytest.raises(ValueError, match="Несовместимая валюта"):
         market_report._aggregate_rows([{"categories": {"Keys": {"earned": "100 USD"}}}])
+
+
+def test_v2_write_failure_shows_fresh_v1_report_without_stale_banner(tmp_path, monkeypatch):
+    import os
+    import time
+    from funpay_analytics.core.fs import atomic_write_json as real_atomic_write_json
+    from funpay_analytics.engine import runner
+
+    for has_stale_v2 in (True, False):
+        work_dir = tmp_path / f"case_{has_stale_v2}"
+        (work_dir / "reports_v2").mkdir(parents=True)
+        (work_dir / "queue.txt").write_text("1:1\n", encoding="utf-8")
+        (work_dir / "library_v2.json").write_text('{"1": {"status": "completed"}}', encoding="utf-8")
+        (work_dir / "reports_v2" / "seller_1.json").write_text(
+            json.dumps(
+                {
+                    "seller_id": 1,
+                    "username": "Seller1",
+                    "currency": "RUB",
+                    "total_reviews": 1,
+                    "categories": {"Keys": {"reviews": [{"price": 300.0}], "candidate_lots": []}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        if has_stale_v2:
+            v2_path = work_dir / "market_report_v2.json"
+            v2_path.write_text(
+                json.dumps([{"seller_id": 1, "total_reviews": 1, "categories": {"Keys": {"reviews": [{"price": 44.0}]}}}]),
+                encoding="utf-8",
+            )
+            past = time.time() - 5.0
+            os.utime(v2_path, (past, past))
+
+        out = StringIO()
+        con = Console(file=out, width=160, color_system=None)
+        monkeypatch.setattr(tui_scraping, "console", con)
+        monkeypatch.setattr(market_report, "console", con)
+        monkeypatch.setattr(tui_scraping, "async_confirm", AsyncMock(return_value=True))
+        monkeypatch.setattr(tui_scraping, "async_input", AsyncMock(return_value=""))
+        monkeypatch.setattr("builtins.input", lambda *_: "")
+
+        def fail_v2(path, data):
+            if str(path).endswith("market_report_v2.json"):
+                return False
+            return real_atomic_write_json(path, data)
+
+        monkeypatch.setattr(runner, "atomic_write_json", fail_v2)
+        collect = AsyncMock(side_effect=AssertionError("unexpected network call"))
+        asyncio.run(tui_scraping.run_full_pipeline(work_dir, collect_sellers=collect, parse_market=runner.run_pipeline))
+
+        rendered = out.getvalue()
+        assert "Отчет обновлен в market_report.json" in rendered
+        assert "Будет показана предыдущая сводка" not in rendered
+        assert "300.00 RUB" in rendered
+        assert "44.00 RUB" not in rendered
+
+        # Standalone analytics screen also picks the newer V1 file
+        out_standalone = StringIO()
+        monkeypatch.setattr(market_report, "console", Console(file=out_standalone, width=160, color_system=None))
+        market_report.show_market_analytics(work_dir)
+        assert "300.00 RUB" in out_standalone.getvalue()
+        assert "44.00 RUB" not in out_standalone.getvalue()
+
+
+def test_async_input_and_prompts_cancel_promptly_without_waiting_for_enter(monkeypatch):
+    import os
+    import time
+    import pytest
+    from funpay_analytics.tui import console as tui_console
+
+    r_fd, w_fd = os.pipe()
+    r_stream = os.fdopen(r_fd, "r", encoding="utf-8")
+    try:
+        t0 = time.monotonic()
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            asyncio.run(asyncio.wait_for(tui_console.async_input("Prompt: ", stream=r_stream), timeout=0.05))
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5
+    finally:
+        try:
+            os.close(w_fd)
+        except OSError:
+            pass
+        r_stream.close()
+
+    # Functional checks for async_input, async_prompt, and async_confirm over StringIO
+    out_buf = StringIO()
+    test_console = Console(file=out_buf, force_terminal=False, width=120, color_system=None)
+    monkeypatch.setattr(tui_console, "console", test_console)
+
+    assert asyncio.run(tui_console.async_input(stream=StringIO("hello\n"))) == "hello"
+    assert asyncio.run(tui_console.async_prompt("Choice", choices=["1", "2"], default="1", stream=StringIO("\n"))) == "1"
+    assert asyncio.run(tui_console.async_prompt("Choice", choices=["1", "2"], stream=StringIO("bad\n2\n"))) == "2"
+    assert asyncio.run(tui_console.async_confirm("Proceed?", default=True, stream=StringIO("n\n"))) is False

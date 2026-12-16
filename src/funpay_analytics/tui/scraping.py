@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import re
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -19,6 +20,7 @@ from funpay_analytics.core import (
     load_proxies,
     sanitize_proxy_secrets,
 )
+from funpay_analytics.core.locks import interprocess_file_lock
 from funpay_analytics.core.money import sum_review_prices_minor
 from funpay_analytics.core.seller_report import seller_id_key
 from funpay_analytics.scraper.client import FUNPAY_COOKIES, parse_profile
@@ -26,11 +28,30 @@ from funpay_analytics.tui.console import FP_BLUE, FP_WHITE, async_confirm, async
 from funpay_analytics.tui.market_report import show_market_analytics
 
 
-def _accepts_base_dir(fn: Callable[..., Any]) -> bool:
+def _accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
     try:
-        return "base_dir" in inspect.signature(fn).parameters
+        return kwarg in inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
+
+
+def _accepts_base_dir(fn: Callable[..., Any]) -> bool:
+    return _accepts_kwarg(fn, "base_dir")
+
+
+def _write_seller_report_sync(
+    target_dir: Path,
+    out_file: Path,
+    res: dict[str, Any],
+    *,
+    lock_path: Path | None = None,
+) -> bool:
+    if lock_path is not None:
+        with interprocess_file_lock(lock_path):
+            target_dir.mkdir(parents=True, exist_ok=True)
+            return bool(atomic_write_json(str(out_file), res))
+    target_dir.mkdir(parents=True, exist_ok=True)
+    return bool(atomic_write_json(str(out_file), res))
 
 
 def _count_queue_sellers_sync(queue_file: Path) -> int:
@@ -118,25 +139,33 @@ async def run_full_pipeline(
                 return
 
         console.print(f"\n[bold {FP_BLUE}]2. Запуск массового параллельного парсера FunPay...[/bold {FP_BLUE}]")
-        report_path = base_dir / "market_report_v2.json"
-        previous_report = await asyncio.to_thread(_report_revision, report_path)
+        report_v2_path = base_dir / "market_report_v2.json"
+        report_v1_path = base_dir / "market_report.json"
+        prev_v2 = await asyncio.to_thread(_report_revision, report_v2_path)
+        prev_v1 = await asyncio.to_thread(_report_revision, report_v1_path)
         success = await parse_market(base_dir=str(base_dir)) if _accepts_base_dir(parse_market) else await parse_market()
-        current_report = await asyncio.to_thread(_report_revision, report_path)
+        curr_v2 = await asyncio.to_thread(_report_revision, report_v2_path)
+        curr_v1 = await asyncio.to_thread(_report_revision, report_v1_path)
+        v2_updated = curr_v2 is not None and curr_v2 != prev_v2
+        v1_updated = curr_v1 is not None and curr_v1 != prev_v1
+        updated_path: Path | None = report_v2_path if v2_updated else (report_v1_path if v1_updated else None)
         if success is False:
             console.print(
                 "\n[bold red][!] Внимание: Парсинг завершился с ошибками: часть задач не удалось обработать или сохранить![/bold red]"
             )
-        elif current_report is not None and current_report != previous_report:
-            console.print(f"\n[bold {FP_BLUE}]✅ Массовый парсинг завершен! Отчет обновлен в market_report_v2.json[/bold {FP_BLUE}]")
+            if updated_path is not None:
+                console.print(f"[bold {FP_BLUE}]Отчет обновлен в {updated_path.name}[/bold {FP_BLUE}]")
+        elif updated_path is not None:
+            console.print(f"\n[bold {FP_BLUE}]✅ Массовый парсинг завершен! Отчет обновлен в {updated_path.name}[/bold {FP_BLUE}]")
         else:
             console.print(f"\n[bold {FP_BLUE}]Массовый парсинг завершен. Новый отчёт не записан.[/bold {FP_BLUE}]")
-        legacy_report = base_dir / "market_report.json"
-        if current_report == previous_report and (
-            current_report is not None or await asyncio.to_thread(legacy_report.is_file)
-        ):
+        if updated_path is None and (curr_v2 is not None or curr_v1 is not None):
             console.print("Будет показана предыдущая сводка.")
         await async_input("\nНажмите Enter для просмотра аналитики...")
-        await asyncio.to_thread(show_market_analytics, base_dir)
+        if updated_path is not None and _accepts_kwarg(show_market_analytics, "report_file"):
+            await asyncio.to_thread(show_market_analytics, base_dir, report_file=updated_path)
+        else:
+            await asyncio.to_thread(show_market_analytics, base_dir)
     except (KeyboardInterrupt, asyncio.CancelledError):
         console.print(f"\n[bold {FP_BLUE}][!] Сбор рынка прерван пользователем.[/bold {FP_BLUE}]")
         raise
@@ -269,6 +298,7 @@ async def run_single_seller_parse(base_dir: Path) -> None:
         console.print(table)
 
         reports_dir = base_dir / "reports_v2"
+        lock_path: Path | None = None
         if is_limited:
             limit_tag = res.get("max_reviews") if res.get("max_reviews") is not None else "limited"
             target_dir = reports_dir / "samples"
@@ -279,11 +309,12 @@ async def run_single_seller_parse(base_dir: Path) -> None:
         else:
             target_dir = reports_dir
             out_path = target_dir / f"seller_{user_id}.json"
+            safe_uid = re.sub(r"[^a-zA-Z0-9_-]", "_", str(user_id)) or "unknown"
+            lock_path = reports_dir / ".locks" / f"seller_{safe_uid}.lock"
 
-        await asyncio.to_thread(target_dir.mkdir, parents=True, exist_ok=True)
         out_file = str(out_path)
         safe_out_file = escape(out_file)
-        if await asyncio.to_thread(atomic_write_json, out_file, res):
+        if await asyncio.to_thread(_write_seller_report_sync, target_dir, out_path, res, lock_path=lock_path):
             if is_limited or is_partial:
                 console.print(
                     f"[{FP_BLUE}]Неполный/ограниченный снимок сохранен отдельно в {safe_out_file} "

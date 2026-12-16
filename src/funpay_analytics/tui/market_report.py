@@ -51,14 +51,32 @@ def _check_explicit_rub_amounts(row: dict[str, Any]) -> str | None:
     return None
 
 
-def show_market_analytics(base_dir: Path) -> None:
-    report_file = base_dir / "market_report_v2.json"
-    if not report_file.exists():
-        report_file = base_dir / "market_report.json"
-    if not report_file.exists():
+def _select_latest_report_file(base_dir: Path) -> Path | None:
+    v2_file = base_dir / "market_report_v2.json"
+    v1_file = base_dir / "market_report.json"
+    v2_exists = v2_file.is_file()
+    v1_exists = v1_file.is_file()
+    if v2_exists and v1_exists:
+        try:
+            if v1_file.stat().st_mtime_ns > v2_file.stat().st_mtime_ns:
+                return v1_file
+        except OSError:
+            pass
+        return v2_file
+    if v2_exists:
+        return v2_file
+    if v1_exists:
+        return v1_file
+    return None
+
+
+def show_market_analytics(base_dir: Path, *, report_file: Path | None = None) -> None:
+    target_file = report_file if report_file is not None else _select_latest_report_file(base_dir)
+    if target_file is None or not target_file.exists():
         console.print(f"[bold {FP_WHITE}]❌ Файл отчета market_report.json / market_report_v2.json не найден![/bold {FP_WHITE}]")
         input("\nНажмите Enter для возврата в меню...")
         return
+    report_file = target_file
 
     try:
         with report_file.open(encoding="utf-8-sig") as file:

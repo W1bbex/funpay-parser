@@ -5,6 +5,7 @@ import inspect
 import json
 import os
 import random
+import re
 import threading
 import time
 from pathlib import Path
@@ -23,6 +24,7 @@ from funpay_analytics.core import (
     resolve_base_dir,
     sanitize_proxy_secrets,
 )
+from funpay_analytics.core.locks import interprocess_file_lock
 from funpay_analytics.core.seller_report import report_completeness, seller_id_key
 from funpay_analytics.scraper.client import (
     FUNPAY_COOKIES,
@@ -69,15 +71,16 @@ def _write_worker_report_sync(
     cancel_event: threading.Event | None = None,
     io_tracker: tuple[threading.Condition, list[int]] | None = None,
 ) -> tuple[str, bool, bool]:
-    """Resolves destination and atomically writes a worker report under per-seller lock."""
+    """Resolves destination and atomically writes a worker report under per-seller interprocess lock."""
     canonical_path = os.path.join(reports_dir, f"seller_{user_id}.json")
-    file_lock = _get_library_write_lock(canonical_path)
+    safe_uid = re.sub(r"[^a-zA-Z0-9_-]", "_", str(user_id)) or "unknown"
+    lock_path = Path(reports_dir) / ".locks" / f"seller_{safe_uid}.lock"
     if io_tracker is not None:
         cond, active_ref = io_tracker
         with cond:
             active_ref[0] += 1
     try:
-        with file_lock:
+        with interprocess_file_lock(lock_path):
             if cancel_event is not None and cancel_event.is_set():
                 return canonical_path, True, False
             report_path, is_canonical_target = _resolve_worker_report_path(
@@ -693,14 +696,19 @@ async def run_pipeline(
         reports_dir = os.path.join(effective_base_dir, "reports_v2")
         if not missing_input and await asyncio.to_thread(os.path.exists, reports_dir):
             summary, cat_counts = await asyncio.to_thread(_collect_market_summary_sync, reports_dir)
-            saved_v2 = await asyncio.to_thread(
-                atomic_write_json, os.path.join(effective_base_dir, "market_report_v2.json"), summary
-            )
             saved_v1 = await asyncio.to_thread(
                 atomic_write_json, os.path.join(effective_base_dir, "market_report.json"), summary
             )
+            saved_v2 = await asyncio.to_thread(
+                atomic_write_json, os.path.join(effective_base_dir, "market_report_v2.json"), summary
+            )
             if not saved_v2 or not saved_v1:
-                logger.error("Ошибка сохранения итоговых файлов отчета market_report*.json!")
+                failed_names = [
+                    name
+                    for name, ok in (("market_report_v2.json", saved_v2), ("market_report.json", saved_v1))
+                    if not ok
+                ]
+                logger.error(f"Ошибка сохранения итоговых файлов отчета: {', '.join(failed_names)}!")
                 report_save_failed = True
 
         mins = int(global_elapsed // 60)
