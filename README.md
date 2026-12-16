@@ -1,74 +1,61 @@
-# FunPay Parser — быстрый асинхронный парсер и скрапер FunPay
+# FunPay Parser — асинхронный парсер и SQLite-first движок аналитики FunPay
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.10%2B-blue?style=for-the-badge&logo=python" alt="Python Version" />
   <img src="https://img.shields.io/badge/Engine-curl--cffi_TLS_Impersonate-orange?style=for-the-badge" alt="curl-cffi" />
-  <img src="https://img.shields.io/badge/Network-Async_Proxy_Pool-green?style=for-the-badge" alt="Proxy Pool" />
-  <img src="https://img.shields.io/badge/Storage-SQLite_WAL_%2B_SHA--256_Lake-blueviolet?style=for-the-badge" alt="Storage" />
+  <img src="https://img.shields.io/badge/Storage-SQLite_WAL_%2B_Raw_Gzip_Lake-blueviolet?style=for-the-badge" alt="Storage" />
+  <img src="https://img.shields.io/badge/Typing-mypy_strict_%2B_ruff-brightgreen?style=for-the-badge" alt="Typing" />
   <img src="https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/W1bbex/459f378489d53b17ac5961f94e7a5184/raw/funpay-parser.json&style=for-the-badge&logo=pytest" alt="Pytest" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License" />
 </p>
 
-**FunPay Parser** — это асинхронный парсер, скрапер и аналитический инструмент для сбора отзывов, активных лотов, калибровки прокси и оценки рыночных объемов маркетплейса **FunPay**.
-
-Парсер распределяет задачи между асинхронными воркерами, повторяет неудачные запросы и сохраняет результаты для дальнейшего анализа. Соберите данные по одному продавцу или запустите массовый сбор из интерактивного меню.
+**FunPay Parser** (`funpay_parser`) — асинхронный парсер профилей, лотов, отзывов и заказов **FunPay** с единым **SQLite WAL** хранилищем, строгой слоистой архитектурой и без промежуточных JSON/TXT файлов состояния.
 
 ---
 
 ## 🛠 Технологический стек
 
-| Слой | Технологии и стандарты |
+| Слой | Технологии и контракты |
 | :--- | :--- |
-| **Network & Anti-Detect** | `curl_cffi` (TLS Impersonate: Chrome 120, Chrome 124, Edge 101), HTTP/2 & Akamai Fingerprinting, `asyncio` |
-| **Data Storage & Lake** | **SQLite** (`WAL-mode`, Foreign Keys, версионные SQL-миграции) + неизменяемое **Raw Gzip Data Lake** (`SHA-256` дедупликация) |
-| **Parsing & Normalization** | [`funpayparsers`](https://github.com/funpayhub/funpayparsers) (FunPay Hub), `BeautifulSoup4`, MIME/MHTML потоковый декодер |
-| **Financial Math Engine** | Интервалы цен через `Decimal`, `Reverse Lot Matching Engine` |
-| **Interactive TUI & Logs** | `Rich` (интерактивные дашборды, таблицы, спиннеры), `Loguru` (ротация логов 10 MB, zip-компрессия, маскирование секретов) |
-| **Quality & Testing** | `pytest` (офлайн-тесты: моки сетевого стека, проверка транзакций, регрессионное покрытие) |
+| **`domain/`** | Чистые immutable DTO (`dataclass(frozen=True, slots=True)`), денежная математика в копейках/центах (`Decimal`), корзины округления FunPay и UTC-таймстампы (`zero I/O`) |
+| **`storage/`** | **SQLite WAL** (`PRAGMA foreign_keys = ON`, миграции `001`–`006`), репозитории (`RunsRepository`, `SellersRepository`, `OrdersRepository`, `ProxyHealthRepository`, `AnalyticsQueries`), `RawLake` (gzip + SHA-256) для сырых HTML/MHTML захватов |
+| **`collectors/`** | `curl_cffi` TLS-impersonation, [`funpayparsers`](https://github.com/funpayhub/funpayparsers), `BeautifulSoup4`, MIME/MHTML декодер — чистые коллекторы за `Protocol`-ами (`ProfileScraper`, `QueueSource`, `ProxyRanker`) без записи на диск |
+| **`services/`** | `ScrapeService`, `ImportService`, `ExportService` (opt-in JSON/CSV), DI-контейнер `AppServices.from_settings(...)` |
+| **`ui/`** | Единый CLI `funpay-parser` и тонкий TUI на `Rich` с отменяемым `async_input` |
+| **Качество и CI** | `pytest`, `ruff` (`E/W/F/UP/B/ASYNC`), `mypy --strict` (Windows + Linux, Python 3.10–3.13) |
 
 ---
 
-## ⚡ Инженерные особенности ядра (Deep Dive)
+## 🏗️ Архитектура
 
-### 1. 🛡️ Асинхронный пул воркеров и работа с прокси
-* **Асинхронная изоляция сбоев**: Каждый воркер работает со своим изолированным сетевым сеансом `requests.AsyncSession`.
-* **Контроль повторных попыток**: Если прокси ловит таймаут или ошибку, задача возвращается в очередь `asyncio.Queue` с индивидуальным счётчиком попыток (`retry_map`), исключая бесконечные циклы на удалённых/забаненных аккаунтах (`404`). При 3 ошибках подряд (`consecutive_errors >= 3`) проблемный узел мягко отключается.
-* **Автоматический Fallback**: К списку доступных подключений добавляется локальный интерфейс (`Родной IP`). Если все воркеры остановятся после ошибок, часть задач может остаться в очереди — проверяйте результат сбора.
-* **Smart Throttling & 429 Handler**: Повторные попытки с увеличением задержки `(attempt + 1) * 15` секунд при ответах 429 и случайные паузы между запросами.
-
-```python
-# Контроль ретраев и защита пула от зависания на удаленных профилях (404)
-retries = retry_map.get(user_id, 0) + 1
-retry_map[user_id] = retries
-if retries < 3:
-    logger.warning(f"[Воркер {worker_id} | IP: {ip_name}] Ошибка ({retries}/3). Возвращаем {user_id} в очередь.")
-    queue.put_nowait(user_id)
-else:
-    library[user_id] = {'status': 'failed', 'error': 'max_retries_exceeded'}
+```mermaid
+flowchart TD
+    UI["ui (cli.py, tui/menu.py, tui/views.py)"] -->|"вызывает use-cases и рендерит DTO"| SVC["services (ScrapeService, ImportService, ExportService)"]
+    SVC -->|"оркестрирует через Protocol"| COL["collectors (FunPayScraper, RmtHubCollector, own_orders, proxies)"]
+    SVC -->|"читает/пишет в транзакциях"| STG["storage (Database WAL, RawLake, Repositories)"]
+    STG -->|"зависит только от моделей и Settings"| DOM["domain (models, money, lot_filter, time_utils)"]
+    COL -->|"возвращает чистые модели"| DOM
+    SVC --> DOM
+    UI -->|"использует только DTO"| DOM
+    CFG["config.py (Settings)"] --> STG
+    CFG --> SVC
 ```
 
----
+### Ключевые инварианты
 
-### 2. 🥷 Детерминированный TLS-Fingerprinting (`curl_cffi`)
-* **Привязка отпечатков (`TLS Affinity`)**: Функция `get_browser_for_proxy()` детерминированно выбирает профиль браузера по URL прокси (`chrome110`, `chrome116`, `chrome120`, `edge101`, `chrome124`).
-* **Эмуляция HTTP/2 & Akamai**: Имитация заголовков `Sec-Ch-Ua`, `Sec-Ch-Ua-Platform` и порядка шифров TLS.
-
-```python
-def get_browser_for_proxy(proxy_url: str) -> str:
-    """Выбирает профиль браузера по URL прокси."""
-    IMPERSONATES = ["chrome110", "chrome116", "chrome120", "edge101", "chrome124"]
-    if not proxy_url:
-        return "chrome120"
-    hash_val = sum(ord(c) for c in proxy_url)
-    return IMPERSONATES[hash_val % len(IMPERSONATES)]
-```
+1. **SQLite WAL — единственный источник истины.** Очереди запусков (`scrape_runs`, `scrape_run_items`, `scrape_run_failed_pages`), состояние прокси (`proxy_health`), снимки (`raw_snapshots`, `lot_snapshots`, `reviews`, `snapshot_candidate_lots`) и собственные заказы (`own_orders`) хранятся в одной транзакционной БД без промежуточных JSON/TXT файлов состояния.
+2. **Честная изоляция запусков и возраста данных.** Сводка запуска выбирает только снимки конкретного `run_id`, фиксирует сколько снимков собрано заново и сколько переиспользовано по возрасту, а также показывает точный диапазон времени `collected_at`.
+3. **Wheel-safe конфигурация (`config.py`).** При запуске из локального репозитория данные хранятся в `<repo>/data/`, при установке пакетом (`pip install .`) — в системной пользовательской директории (`%LOCALAPPDATA%\funpay-parser` на Windows, `~/.local/share/funpay-parser` на Linux, `~/Library/Application Support/funpay-parser` на macOS).
 
 ---
 
-### 3. 🧠 Reverse Lot Matching Engine (Обратный матчинг лотов)
-В публичных отзывах на FunPay нет прямой ссылки на купленный лот — отображается только округлённая сумма сделки и категория. Движок математически восстанавливает кандидатов среди лотов продавца:
-* **Динамические ценовые интервалы (`get_review_interval`)**: Учёт ступенчатого округления FunPay (кратности 10, 100, 1000 рублей) и сервисных сборов.
-* **Расчёт кратностей количества**:
+## 🧠 Reverse Lot Matching Engine
+
+В публичных отзывах FunPay нет прямой ссылки на купленный лот — отображается округлённая сумма сделки и категория. Модуль `domain/lot_filter.py` сопоставляет категории и фильтрует лоты-кандидаты:
+
+* **Ступенчатые корзины округления (`get_review_interval`)**: шаг 10 (< 100), шаг 100 (< 1000) и шаг 1000 (>= 2000) с пограничными окнами `[95, 150)` и `[950, 1500)`.
+* **Точные некруглые суммы (`is_exact_candidate`)**: проверка делимости суммы отзыва на цену лота.
+* **Кратность количества (`is_candidate`)**:
 
 ```math
 \begin{aligned}
@@ -77,116 +64,88 @@ def get_browser_for_proxy(proxy_url: str) -> str:
 \end{aligned}
 ```
 
-Совпадения и рассчитанные суммы являются оценками и не подтверждают фактическую выручку продавца.
-
----
-
-### 4. 💾 Двухуровневое хранилище: SQLite WAL + Raw Gzip Lake
-* **Raw Data Lake (`data/raw/`)**: Импортируемый профиль, список заказов или JSON-срез хешируется по **SHA-256** и атомарно сжимается в `.gz`. Повторные дампы с тем же хешем дедуплицируются на лету.
-* **Реляционное ядро (`SQLite WAL`)**: Схема данных управляется автоматическим мигратором (`001_initial.sql` ➔ `002_stage2.sql` ➔ `003_stage2_update.sql` ➔ `004_indexes.sql`) и включает таблицы `raw_snapshots`, `sellers`, `lots`, `lot_snapshots`, `reviews`, `own_orders`, `snapshot_candidate_lots`.
-* **Атомарная замена файлов**: Запись снапшотов состояния и JSON-отчётов выполняется через временный дескриптор `.tmp` с атомарной заменой `os.replace()` на уровне ядра ОС.
-
----
-
-### 5. 🔒 Безопасность и санитизация логов
-* Функция `hide_proxy_credentials()` автоматически вырезает учётные данные из всех форматов (`socks5://user:pass@ip:port`, `http://user:pass@ip:port`, `ip:port:user:pass`), предотвращая утечку приватных прокси в консоль или лог-файлы.
-
----
-
-## 🏗️ Архитектура ETL-пайплайна
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Admin as CLI / Task Runner
-    participant Queue as asyncio.Queue (Очередь ID)
-    participant Pool as Worker Pool
-    participant TLS as curl_cffi (TLS Impersonator)
-    participant FP as FunPay Gateway
-    participant Match as Reverse Lot Matching
-    participant Storage as Локальный JSON-отчёт
-
-    Admin->>Queue: Загрузка списка продавцов (queue.txt)
-    Queue->>Pool: Распределение задач по воркерам
-
-    rect rgb(20, 30, 45)
-        note right of Pool: Повторные попытки
-        Pool->>TLS: Запрос с привязанным TLS-отпечатком
-        TLS->>FP: Fetch Profile & Paginated Reviews
-        alt Ошибка 429 / 404 или таймаут прокси
-            FP-->>Pool: Error / 429 / 404
-            Pool->>Queue: Возврат в очередь (до 3 попыток)
-            Pool->>Pool: Изоляция упавшего прокси
-        else Успешный ответ (200 OK)
-            FP-->>Pool: HTML Payload
-            Pool->>Match: Расчёт интервалов и сопоставление лотов
-            Pool->>Storage: Сохранение результатов в JSON
-        end
-    end
-
-    Storage->>Admin: Итоговый Market Intelligence Report (TUI Dashboard)
-```
-
 ---
 
 ## 📦 Быстрый старт
 
 ### Вариант 1: Запуск в один клик (Windows)
-Просто запустите **`run.bat`**. Скрипт автоматически проверит окружение, при необходимости создаст `.venv`, установит зависимости из `requirements.txt` и откроет интерактивное меню:
+
+Запустите **`run.bat`** — скрипт создаст `.venv`, установит пакет из `pyproject.toml` и откроет интерактивное TUI-меню:
 
 ```text
-  1. 🚀 ЗАПУСК ПОЛНОГО СБОРА РЫНКА (RMTHub Топ ➔ FunPay Отзывы ➔ Отчет)
-  2. 📊 Глобальная аналитика рынка (обороты, топ ниши, сводка по загруженным данным)
-  3. 🔍 Быстрый парсинг одного продавца по ID
-  4. 🌐 Прокси: добавить, открыть файл, проверить пинг
-  0. 🚪 Выход
+  1. Запуск полного сбора рынка (RMTHub -> FunPay -> SQLite)
+  2. Аналитика рынка (последний запуск / вся база / экспорт)
+  3. Быстрый парсинг / просмотр одного продавца по ID
+  4. Прокси: калибровка и управление proxies.txt
+  0. Выход
 ```
 
-### Вариант 2: Ручная установка и CLI
+### Вариант 2: Установка и CLI
+
 ```powershell
 git clone https://github.com/W1bbex/funpay-parser.git
 cd funpay-parser
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 
-# Запуск интерактивного TUI-комбайна
+# Интерактивное TUI-меню
 .\.venv\Scripts\python.exe -u main.py
 ```
 
-Команды интерактивного меню находятся в `src/funpay_analytics/tui/`. Там же расположены вывод рыночного отчёта, сбор данных и управление прокси.
+Основные команды CLI (`funpay-parser` или `python -m funpay_parser`):
 
-### Модульный CLI для работы с SQLite хранилищем
 ```powershell
-# Добавить каталог src в путь импорта для текущего окна PowerShell
-$env:PYTHONPATH = "src"
+# Инициализировать схему и миграции SQLite
+funpay-parser init-db
 
-# Инициализация SQLite базы (WAL + миграции)
-.\.venv\Scripts\python.exe -m funpay_analytics.cli init-db
+# Спарсить очередь топ-продавцов с RMTHub (или конкретных продавцов)
+funpay-parser scrape --rmthub --target 200 --max-age-hours 24
+funpay-parser scrape --seller 12345 --seller https://funpay.com/users/67890/
 
-# Импорт собственных заказов из сохраненного MHTML/HTML
-.\.venv\Scripts\python.exe -m funpay_analytics.cli import-own-orders --html dump.mhtml --allow-partial
+# Показать карточку продавца или сводку рынка (глобально / по run_id)
+funpay-parser seller 12345
+funpay-parser market --latest-run
 
-# Импорт HTML-профиля продавца напрямую в БД
-.\.venv\Scripts\python.exe -m funpay_analytics.cli import-profile --html profile.html
+# Импортировать локальные HTML-профили и MHTML/HTML собственных заказов
+funpay-parser import-profile --file profile.html
+funpay-parser import-orders --file orders.mhtml --allow-partial
 
-# Импорт аналитического снимка продавца (seller_snapshot_v2)
-.\.venv\Scripts\python.exe -m funpay_analytics.cli import-seller-json --file reports_v2/seller_example.json
+# Опциональный экспорт отчёта в JSON или CSV
+funpay-parser export --type market --format json --out market.json
+funpay-parser export --type market --format csv --out market.csv
+funpay-parser export --type seller --seller-id 12345 --out seller_12345.json
+
+# Проверить и откалибровать прокси из proxies.txt в таблицу proxy_health
+funpay-parser proxies --calibrate
 ```
 
-Для команд импорта укажите пути к собственным файлам. Очередь, отчёты и прокси-листы сохраняются локально; примеры в `examples/` не содержат реальных данных.
+### Конфигурация (`.env`)
 
-### Запуск тестов
+При необходимости скопируйте `.env.example` в `.env`. Относительные пути в `.env` разрешаются относительно каталога файла `.env`:
+
+- `FUNPAY_DATA_DIR` — корень данных (БД, `raw/`, `logs/`)
+- `FUNPAY_DB_PATH` — явный путь к файлу SQLite
+- `FUNPAY_PROXIES_FILE` — путь к входному списку прокси `proxies.txt`
+- `FUNPAY_MAX_CONCURRENCY` — лимит параллельных воркеров скрапинга
+- `FUNPAY_SQLITE_TIMEOUT_S` — таймаут ожидания блокировок SQLite
+
+---
+
+## 🧪 Тестирование и проверки качества
+
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests -q
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m ruff check --select B,ASYNC src tests main.py
+.\.venv\Scripts\python.exe -m mypy --strict src/funpay_parser
 ```
 
 ---
 
-## 🤝 Благодарности (Acknowledgements)
+## 🤝 Благодарности
 
-Выражаем признательность и респект сторонним опенсорс-проектам и сервисам:
-* **[funpayhub/funpayparsers](https://github.com/funpayhub/funpayparsers)** — за быструю, типизированную и надежную библиотеку разбора HTML-сущностей FunPay на базе движка `Selectolax`. В проекте используются парсеры отзывов и профилей (`ReviewsParser`, `ProfilePageParser`).
-* **[RMTHub](https://rmthub.com)** — за открытый рейтинг и аналитический каталог продавцов, используемый для формирования первичной очереди парсинга (`queue.txt`).
+* **[funpayhub/funpayparsers](https://github.com/funpayhub/funpayparsers)** — парсинг HTML-страниц и отзывов FunPay на базе `Selectolax`.
+* **[RMTHub](https://rmthub.com)** — открытый рейтинг топ-продавцов.
 
 ## 👤 Автор
 
