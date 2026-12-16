@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import gzip
 import hashlib
 import os
@@ -9,11 +11,16 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+from funpay_analytics.core.locks import interprocess_file_lock
+from funpay_analytics.storage._env import load_env_paths
+
+load_env_paths(project_root=Path(__file__).resolve().parents[3])
+
 
 def get_data_dir() -> Path:
     data_dir_env = os.environ.get("FUNPAY_DATA_DIR")
-    if data_dir_env:
-        return Path(data_dir_env).resolve()
+    if isinstance(data_dir_env, str) and data_dir_env.strip():
+        return Path(data_dir_env.strip()).resolve()
     # Resolve relative to project root (funpay-parser/data)
     return Path(__file__).resolve().parents[3] / "data"
 
@@ -85,7 +92,8 @@ def save_raw_snapshot_with_status(
     file_name = f"{content_sha256}.{safe_ext}.gz"
     file_path = raw_dir / file_name
 
-    if os.environ.get("FUNPAY_DATA_DIR"):
+    data_dir_env = os.environ.get("FUNPAY_DATA_DIR")
+    if isinstance(data_dir_env, str) and data_dir_env.strip():
         compressed_path_relative = str(file_path.resolve()).replace("\\", "/")
     else:
         compressed_path_relative = f"data/raw/{safe_source}/{file_name}"
@@ -129,9 +137,31 @@ def get_raw_snapshot_path(source_type: str, content: str | bytes | bytearray, ex
     return get_data_dir() / "raw" / safe_source / f"{content_sha256}.{safe_ext}.gz"
 
 
+def compute_content_sha256(content: str | bytes | bytearray) -> str:
+    """Computes SHA-256 hex digest for raw snapshot payload."""
+    return hashlib.sha256(_encode_content_bytes(content)).hexdigest()
+
+
+@contextmanager
+def raw_snapshot_digest_lock(
+    source_type: str,
+    content_sha256: str,
+    *,
+    timeout: float = 60.0,
+) -> Iterator[None]:
+    """Serializes publication, DB commit, and rollback cleanup for the same raw digest across processes."""
+    safe_source = _sanitize_path_component(source_type, default="misc")
+    safe_sha = _sanitize_path_component(content_sha256, default="unknown")
+    lock_path = get_data_dir() / "raw" / ".locks" / f"{safe_source}_{safe_sha}.lock"
+    with interprocess_file_lock(lock_path, timeout=timeout):
+        yield
+
+
 __all__ = [
+    "compute_content_sha256",
     "get_data_dir",
     "get_raw_snapshot_path",
+    "raw_snapshot_digest_lock",
     "save_raw_snapshot",
     "save_raw_snapshot_with_status",
 ]

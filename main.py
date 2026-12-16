@@ -34,11 +34,12 @@ for _p in (str(SRC_DIR), str(BASE_DIR)):
         sys.path.insert(0, _p)
 
 
-from dotenv import load_dotenv
 from rich.markup import escape
 from rich.prompt import Prompt
 
-load_dotenv()
+from funpay_analytics.storage._env import load_env_paths
+
+load_env_paths(project_root=BASE_DIR)
 
 from fetch_ids import main as collect_sellers
 from funpay_analytics.tui.console import FP_BLUE, FP_WHITE, console, show_banner

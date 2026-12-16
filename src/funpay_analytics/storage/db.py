@@ -9,12 +9,11 @@ import sqlite3
 import threading
 import time
 
-from dotenv import load_dotenv
 from funpay_analytics.core import logger
-
-load_dotenv()
+from funpay_analytics.storage._env import load_env_paths
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
+load_env_paths(project_root=Path(BASE_DIR))
 default_db_path = os.path.join(BASE_DIR, 'data', 'analytics.sqlite3')
 _raw_db_env = os.environ.get("FUNPAY_DB_PATH")
 DB_PATH = _raw_db_env.strip() if isinstance(_raw_db_env, str) and _raw_db_env.strip() else default_db_path

@@ -181,3 +181,51 @@ def test_init_db_works_inside_directory_with_brackets_and_readonly_skips_missing
         with db.get_db(readonly=True):
             pass
     assert not missing_db.exists()
+
+
+def test_migration_005_backfills_lot_snapshot_time_from_raw_and_preserves_ingested_time(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from funpay_analytics.storage import db
+
+    full_migrations = Path(db.MIGRATIONS_DIR)
+    pre_005_migrations = tmp_path / "pre_005_migrations"
+    pre_005_migrations.mkdir()
+    for migration in full_migrations.glob("00[1-4]_*.sql"):
+        (pre_005_migrations / migration.name).write_bytes(migration.read_bytes())
+
+    with monkeypatch.context() as staging:
+        staging.setattr(db, "MIGRATIONS_DIR", str(pre_005_migrations))
+        db.init_db()
+
+    with db.get_db() as conn:
+        conn.execute("INSERT INTO sellers (id, name) VALUES (10, 'Seller')")
+        conn.execute("INSERT INTO lots (id, seller_id) VALUES (20, 10)")
+        conn.execute("INSERT INTO lots (id, seller_id) VALUES (21, 10)")
+        conn.execute(
+            "INSERT INTO raw_snapshots (id, source_type, seller_id, parser_status, fetched_at_utc, created_at_utc, metadata_json) "
+            "VALUES (1, 'seller_snapshot_v2', 10, 'success', '2026-12-13 12:00:00', '2026-12-13 12:00:00', ?)",
+            ('{"collected_at": "2024-01-03T10:00:00+00:00"}',),
+        )
+        conn.execute(
+            "INSERT INTO raw_snapshots (id, source_type, seller_id, parser_status, fetched_at_utc, created_at_utc) "
+            "VALUES (2, 'profile', 10, 'success', '2024-05-01T08:00:00Z', '2026-12-13 12:05:00')"
+        )
+        conn.execute(
+            "INSERT INTO lot_snapshots (lot_id, seller_id, visible_price_minor, snapshot_time_utc, raw_snapshot_id) "
+            "VALUES (20, 10, 10000, '2026-12-13 12:00:00', 1)"
+        )
+        conn.execute(
+            "INSERT INTO lot_snapshots (lot_id, seller_id, visible_price_minor, snapshot_time_utc, raw_snapshot_id) "
+            "VALUES (21, 10, 20000, '2026-12-13 12:05:00', 2)"
+        )
+        conn.commit()
+
+    db.init_db()
+    with db.get_db() as conn:
+        rows = {
+            row["lot_id"]: (row["snapshot_time_utc"], row["ingested_at_utc"])
+            for row in conn.execute("SELECT lot_id, snapshot_time_utc, ingested_at_utc FROM lot_snapshots").fetchall()
+        }
+    assert rows[20] == ("2024-01-03T10:00:00+00:00", "2026-12-13 12:00:00")
+    assert rows[21] == ("2024-05-01T08:00:00Z", "2026-12-13 12:05:00")

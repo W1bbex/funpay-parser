@@ -72,6 +72,9 @@ def main() -> int:
     from utils import extract_user_id
     from funpay_analytics.core.seller_report import seller_id_key
     from funpay_analytics.models import SellerSummary
+    from funpay_analytics.storage._env import load_env_paths
+
+    load_env_paths(project_root=BASE_DIR)
     from funpay_analytics.storage.db import get_db
 
     console.print(BANNER)
