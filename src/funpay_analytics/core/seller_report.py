@@ -36,6 +36,13 @@ def report_completeness(payload: dict[str, Any]) -> str:
     return "complete"
 
 
+def parse_nonneg_int(value: object) -> int | None:
+    """Returns a non-negative int if value is strictly an int (not bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 def seller_id_key(value: object) -> str | None:
     if type(value) is int and value > 0:
         return str(value)

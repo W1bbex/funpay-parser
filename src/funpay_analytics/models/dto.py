@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from funpay_analytics.core.money import sum_review_prices_minor
-from funpay_analytics.core.seller_report import report_completeness
+from funpay_analytics.core.seller_report import parse_nonneg_int, report_completeness
 from funpay_analytics.core.snapshot_time import snapshot_time_key
 
 if sys.version_info >= (3, 11):
@@ -101,9 +101,9 @@ class SellerSummary:
             if currency == "RUR":
                 currency = "RUB"
 
-        raw_total = data.get("total_reviews")
-        has_explicit_total = isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0
-        total_reviews = raw_total if (isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0) else 0
+        parsed_total = parse_nonneg_int(data.get("total_reviews"))
+        has_explicit_total = parsed_total is not None
+        total_reviews = parsed_total if parsed_total is not None else 0
 
         raw_cats = data.get("categories") or {}
 
@@ -238,9 +238,7 @@ class SellerSummary:
                 except ValueError:
                     meta_obj = None
             if meta_obj is not None:
-                raw_snap_total = meta_obj.get("total_reviews")
-                if isinstance(raw_snap_total, int) and not isinstance(raw_snap_total, bool) and raw_snap_total >= 0:
-                    snap_total_reviews = raw_snap_total
+                snap_total_reviews = parse_nonneg_int(meta_obj.get("total_reviews"))
                 raw_meta_curr = meta_obj.get("currency")
                 if isinstance(raw_meta_curr, str) and raw_meta_curr.strip():
                     currency = "RUB" if raw_meta_curr.strip().upper() == "RUR" else raw_meta_curr.strip().upper()

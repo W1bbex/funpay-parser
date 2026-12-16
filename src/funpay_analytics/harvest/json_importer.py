@@ -3,7 +3,7 @@ import math
 from datetime import datetime, timezone
 
 from funpay_analytics.core import logger, to_price_minor
-from funpay_analytics.core.seller_report import normalize_report_status
+from funpay_analytics.core.seller_report import normalize_report_status, parse_nonneg_int
 from funpay_analytics.core.snapshot_time import parse_snapshot_time, snapshot_time_key
 from funpay_analytics.harvest._projection import (
     compute_seller_projection_state,
@@ -11,7 +11,12 @@ from funpay_analytics.harvest._projection import (
 )
 from funpay_analytics.models import CandidateLotDict
 from funpay_analytics.storage.db import get_db
-from funpay_analytics.storage.raw_lake import get_raw_snapshot_path, save_raw_snapshot_with_status
+from funpay_analytics.storage.raw_lake import (
+    compute_content_sha256,
+    get_raw_snapshot_path,
+    raw_snapshot_digest_lock,
+    save_raw_snapshot_with_status,
+)
 
 _to_price_minor = to_price_minor
 _LOT_LOOKUP_CHUNK_SIZE = 500
@@ -89,12 +94,11 @@ def import_seller_json(file_path):
     if categories is None or not isinstance(categories, dict):
         raise ValueError("Отсутствует или некорректен объект categories")
 
+    ingested_at_utc = datetime.now(timezone.utc).isoformat()
     raw_collected_at = data.get("collected_at")
     undated = raw_collected_at is None or (isinstance(raw_collected_at, str) and not raw_collected_at.strip())
-    if isinstance(raw_collected_at, str) and not raw_collected_at.strip():
-        pass
     if undated:
-        collected_at = datetime.now(timezone.utc).isoformat()
+        collected_at = ingested_at_utc
     else:
         parsed_collected_dt = parse_snapshot_time(raw_collected_at)
         if parsed_collected_dt is None:
@@ -222,246 +226,252 @@ def import_seller_json(file_path):
     is_complete = not is_partial and not truncated_by_limit
     parser_status = "partial" if is_partial else ("limited" if truncated_by_limit else "success")
 
-    raw_total_reviews = data.get("total_reviews")
-    if isinstance(raw_total_reviews, int) and not isinstance(raw_total_reviews, bool) and raw_total_reviews >= 0:
-        reviews_count = raw_total_reviews
-    else:
-        reviews_count = len(parsed_reviews)
+    parsed_total = parse_nonneg_int(data.get("total_reviews"))
+    reviews_count = parsed_total if parsed_total is not None else len(parsed_reviews)
 
-    # Все валидации пройдены, теперь сохраняем на диск
-    raw_snap_path = get_raw_snapshot_path('seller_snapshot_v2', file_bytes, 'json')
-    content_sha256, compressed_path, raw_created_by_me = save_raw_snapshot_with_status(
-        'seller_snapshot_v2', file_bytes, 'json'
-    )
+    # Все валидации пройдены, теперь сохраняем на диск под межпроцессной блокировкой по digest
+    expected_sha256 = compute_content_sha256(file_bytes)
+    with raw_snapshot_digest_lock('seller_snapshot_v2', expected_sha256):
+        raw_snap_path = get_raw_snapshot_path('seller_snapshot_v2', file_bytes, 'json')
+        content_sha256, compressed_path, raw_created_by_me = save_raw_snapshot_with_status(
+            'seller_snapshot_v2', file_bytes, 'json'
+        )
 
-    db_opened = False
-    try:
-        meta_payload: dict[str, object] = {
-            "currency": currency,
-            "collected_at": collected_at,
-            "is_complete": is_complete,
-            "total_reviews": reviews_count,
-        }
-        if seller_rating is not None:
-            meta_payload["rating"] = seller_rating
-        if is_partial:
-            meta_payload["is_partial"] = True
-        if truncated_by_limit:
-            meta_payload["truncated_by_limit"] = True
-        if max_reviews is not None:
-            meta_payload["max_reviews"] = max_reviews
-        with get_db() as conn:
-            db_opened = True
-            try:
-                cursor = conn.cursor()
-                cursor.execute("BEGIN IMMEDIATE")
-                conn.create_function("snapshot_time_key", 1, snapshot_time_key, deterministic=True)
+        db_opened = False
+        try:
+            meta_payload: dict[str, object] = {
+                "currency": currency,
+                "collected_at": collected_at,
+                "is_complete": is_complete,
+                "total_reviews": reviews_count,
+            }
+            if seller_rating is not None:
+                meta_payload["rating"] = seller_rating
+            if is_partial:
+                meta_payload["is_partial"] = True
+            if truncated_by_limit:
+                meta_payload["truncated_by_limit"] = True
+            if max_reviews is not None:
+                meta_payload["max_reviews"] = max_reviews
+            with get_db() as conn:
+                db_opened = True
+                try:
+                    cursor = conn.cursor()
+                    cursor.execute("BEGIN IMMEDIATE")
+                    conn.create_function("snapshot_time_key", 1, snapshot_time_key, deterministic=True)
 
-                if undated:
-                    previous = cursor.execute(
-                        """
-                        SELECT CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.collected_at') END,
-                               fetched_at_utc, created_at_utc
-                        FROM raw_snapshots
-                        WHERE source_type='seller_snapshot_v2' AND external_id=? AND content_sha256=?
-                        """,
-                        (str(seller_id), content_sha256),
-                    ).fetchone()
-                    if previous is not None:
-                        effective_time = next(
-                            (dt for value in previous if (dt := parse_snapshot_time(value)) is not None),
-                            None,
+                    if undated:
+                        previous = cursor.execute(
+                            """
+                            SELECT CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.collected_at') END,
+                                   fetched_at_utc, created_at_utc
+                            FROM raw_snapshots
+                            WHERE source_type='seller_snapshot_v2' AND external_id=? AND content_sha256=?
+                            """,
+                            (str(seller_id), content_sha256),
+                        ).fetchone()
+                        if previous is not None:
+                            effective_time = next(
+                                (dt for value in previous if (dt := parse_snapshot_time(value)) is not None),
+                                None,
+                            )
+                            if effective_time is None:
+                                raise ValueError("У существующего снимка отсутствует корректная дата")
+                            collected_at = effective_time.isoformat()
+                            meta_payload["collected_at"] = collected_at
+
+                    pre_existing_lots = {
+                        int(r[0]): int(r[1])
+                        for r in cursor.execute(
+                            "SELECT id, is_active FROM lots WHERE seller_id = ?",
+                            (seller_id,),
+                        ).fetchall()
+                    }
+                    cursor.execute("SELECT last_seen_at, reviews_count, rating FROM sellers WHERE id=?", (seller_id,))
+                    existing_seller = cursor.fetchone()
+
+                    # Запись в raw_snapshots
+                    cursor.execute('''
+                        INSERT INTO raw_snapshots (source_type, external_id, seller_id, content_sha256, compressed_path, parser_status, parser_version, metadata_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(source_type, external_id, content_sha256) DO UPDATE SET
+                        parser_status=excluded.parser_status,
+                        compressed_path=excluded.compressed_path,
+                        metadata_json=excluded.metadata_json
+                    ''', ('seller_snapshot_v2', str(seller_id), seller_id, content_sha256, compressed_path, parser_status, 'v2', json.dumps(meta_payload)))
+
+                    cursor.execute('''
+                        SELECT id FROM raw_snapshots
+                        WHERE source_type=? AND external_id=? AND content_sha256=?
+                    ''', ('seller_snapshot_v2', str(seller_id), content_sha256))
+                    snapshot_row = cursor.fetchone()
+                    if not snapshot_row:
+                        raise Exception("Не удалось получить ID raw_snapshot")
+                    snapshot_id = snapshot_row[0]
+
+                    existing_last_seen = existing_seller[0] if existing_seller is not None else None
+                    proj = compute_seller_projection_state(
+                        cursor,
+                        seller_id,
+                        snapshot_id,
+                        existing_last_seen,
+                    )
+
+                    if existing_seller is None:
+                        cursor.execute(
+                            "INSERT INTO sellers (id, name, rating, reviews_count, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+                            (seller_id, username, seller_rating, reviews_count, collected_at),
                         )
-                        if effective_time is None:
-                            raise ValueError("У существующего снимка отсутствует корректная дата")
-                        collected_at = effective_time.isoformat()
-                        meta_payload["collected_at"] = collected_at
+                    else:
+                        next_reviews_count = (
+                            proj.resolved_reviews_count
+                            if proj.resolved_reviews_count is not None
+                            else existing_seller[1]
+                        )
+                        next_rating = (
+                            proj.resolved_rating
+                            if proj.resolved_rating is not None
+                            else existing_seller[2]
+                        )
+                        if proj.should_update_identity:
+                            cursor.execute(
+                                "UPDATE sellers SET name=?, rating=?, reviews_count=?, last_seen_at=? WHERE id=?",
+                                (username, next_rating, next_reviews_count, collected_at, seller_id),
+                            )
+                        elif next_rating != existing_seller[2] or next_reviews_count != existing_seller[1]:
+                            cursor.execute(
+                                "UPDATE sellers SET rating=?, reviews_count=? WHERE id=?",
+                                (next_rating, next_reviews_count, seller_id),
+                            )
 
-                pre_existing_lots = {
-                    int(r[0]): int(r[1])
-                    for r in cursor.execute(
-                        "SELECT id, is_active FROM lots WHERE seller_id = ?",
-                        (seller_id,),
-                    ).fetchall()
-                }
-                cursor.execute("SELECT last_seen_at, reviews_count, rating FROM sellers WHERE id=?", (seller_id,))
-                existing_seller = cursor.fetchone()
+                    # Проверка владельцев лотов батчами и вставка уникальных лотов
+                    if parsed_lots:
+                        lot_ids = list(parsed_lots.keys())
+                        existing_owners: dict[int, object] = {}
+                        for start in range(0, len(lot_ids), _LOT_LOOKUP_CHUNK_SIZE):
+                            chunk = lot_ids[start : start + _LOT_LOOKUP_CHUNK_SIZE]
+                            placeholders = ", ".join("?" for _ in chunk)
+                            cursor.execute(
+                                f"SELECT id, seller_id FROM lots WHERE id IN ({placeholders})",
+                                chunk,
+                            )
+                            for row in cursor.fetchall():
+                                existing_owners[row[0]] = row[1]
 
-                # Запись в raw_snapshots
-                cursor.execute('''
-                    INSERT INTO raw_snapshots (source_type, external_id, seller_id, content_sha256, compressed_path, parser_status, parser_version, metadata_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(source_type, external_id, content_sha256) DO UPDATE SET
-                    parser_status=excluded.parser_status,
-                    compressed_path=excluded.compressed_path,
-                    metadata_json=excluded.metadata_json
-                ''', ('seller_snapshot_v2', str(seller_id), seller_id, content_sha256, compressed_path, parser_status, 'v2', json.dumps(meta_payload)))
+                        for lot_id in lot_ids:
+                            existing_owner = existing_owners.get(lot_id)
+                            if existing_owner is not None and str(existing_owner) != str(seller_id):
+                                raise ValueError(
+                                    f"Конфликт владельца: лот {lot_id} уже принадлежит продавцу {existing_owner}"
+                                )
 
-                cursor.execute('''
-                    SELECT id FROM raw_snapshots
-                    WHERE source_type=? AND external_id=? AND content_sha256=?
-                ''', ('seller_snapshot_v2', str(seller_id), content_sha256))
-                snapshot_row = cursor.fetchone()
-                if not snapshot_row:
-                    raise Exception("Не удалось получить ID raw_snapshot")
-                snapshot_id = snapshot_row[0]
+                        cursor.executemany(
+                            '''
+                            INSERT INTO lots (id, seller_id, is_active)
+                            VALUES (?, ?, ?)
+                            ON CONFLICT(id) DO UPDATE SET seller_id=COALESCE(lots.seller_id, excluded.seller_id)
+                            ''',
+                            [(lot_id, seller_id, 0 if proj.manual_anchor_key is not None else 1) for lot_id in lot_ids],
+                        )
 
-                existing_last_seen = existing_seller[0] if existing_seller is not None else None
-                proj = compute_seller_projection_state(
-                    cursor,
-                    seller_id,
-                    snapshot_id,
-                    existing_last_seen,
-                )
+                        cursor.executemany(
+                            '''
+                            INSERT INTO lot_snapshots (
+                                lot_id, seller_id, native_section_name,
+                                title_raw, visible_price_minor, stock, snapshot_time_utc, ingested_at_utc, raw_snapshot_id
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(raw_snapshot_id, lot_id) DO UPDATE SET
+                            native_section_name=excluded.native_section_name,
+                            title_raw=excluded.title_raw,
+                            visible_price_minor=excluded.visible_price_minor,
+                            stock=excluded.stock,
+                            snapshot_time_utc=excluded.snapshot_time_utc,
+                            ingested_at_utc=COALESCE(lot_snapshots.ingested_at_utc, excluded.ingested_at_utc)
+                            ''',
+                            [
+                                (
+                                    lot_id,
+                                    seller_id,
+                                    parsed_lots[lot_id]['section'],
+                                    parsed_lots[lot_id]['title'],
+                                    parsed_lots[lot_id]['price_minor'],
+                                    parsed_lots[lot_id]['stock'],
+                                    collected_at,
+                                    ingested_at_utc,
+                                    snapshot_id,
+                                )
+                                for lot_id in lot_ids
+                            ],
+                        )
 
-                if existing_seller is None:
+                    # Связи snapshot_candidate_lots
+                    cursor.execute("DELETE FROM snapshot_candidate_lots WHERE raw_snapshot_id = ?", (snapshot_id,))
+                    if candidate_links:
+                        cursor.executemany(
+                            '''
+                            INSERT INTO snapshot_candidate_lots (
+                                raw_snapshot_id, category_text, lot_id
+                            ) VALUES (?, ?, ?)
+                            ON CONFLICT(raw_snapshot_id, category_text, lot_id) DO NOTHING
+                            ''',
+                            [(snapshot_id, cat_name, lot_id) for cat_name, lot_id in candidate_links],
+                        )
+
+                    # Пакетная вставка отзывов
+                    if parsed_reviews:
+                        cursor.executemany(
+                            '''
+                            INSERT INTO reviews (
+                                raw_snapshot_id, review_index, seller_id,
+                                rating, text_content, seller_reply, date_text_raw, category_text, price_minor, order_id
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(raw_snapshot_id, review_index) DO UPDATE SET
+                            rating=excluded.rating, text_content=excluded.text_content,
+                            seller_reply=excluded.seller_reply, date_text_raw=excluded.date_text_raw,
+                            category_text=excluded.category_text, price_minor=excluded.price_minor,
+                            order_id=excluded.order_id
+                            ''',
+                            [
+                                (
+                                    snapshot_id,
+                                    index,
+                                    seller_id,
+                                    rev['rating'],
+                                    rev['text_content'],
+                                    rev['seller_reply'],
+                                    rev['date_text_raw'],
+                                    rev['category_text'],
+                                    rev['price_minor'],
+                                    rev['order_id'],
+                                )
+                                for index, rev in enumerate(parsed_reviews)
+                            ],
+                        )
                     cursor.execute(
-                        "INSERT INTO sellers (id, name, rating, reviews_count, last_seen_at) VALUES (?, ?, ?, ?, ?)",
-                        (seller_id, username, seller_rating, reviews_count, collected_at),
-                    )
-                else:
-                    next_reviews_count = (
-                        proj.resolved_reviews_count
-                        if proj.resolved_reviews_count is not None
-                        else existing_seller[1]
-                    )
-                    next_rating = (
-                        proj.resolved_rating
-                        if proj.resolved_rating is not None
-                        else existing_seller[2]
-                    )
-                    if proj.should_update_identity:
-                        cursor.execute(
-                            "UPDATE sellers SET name=?, rating=?, reviews_count=?, last_seen_at=? WHERE id=?",
-                            (username, next_rating, next_reviews_count, collected_at, seller_id),
-                        )
-                    elif next_rating != existing_seller[2] or next_reviews_count != existing_seller[1]:
-                        cursor.execute(
-                            "UPDATE sellers SET rating=?, reviews_count=? WHERE id=?",
-                            (next_rating, next_reviews_count, seller_id),
-                        )
-
-                # Проверка владельцев лотов батчами и вставка уникальных лотов
-                if parsed_lots:
-                    lot_ids = list(parsed_lots.keys())
-                    existing_owners: dict[int, object] = {}
-                    for start in range(0, len(lot_ids), _LOT_LOOKUP_CHUNK_SIZE):
-                        chunk = lot_ids[start : start + _LOT_LOOKUP_CHUNK_SIZE]
-                        placeholders = ", ".join("?" for _ in chunk)
-                        cursor.execute(
-                            f"SELECT id, seller_id FROM lots WHERE id IN ({placeholders})",
-                            chunk,
-                        )
-                        for row in cursor.fetchall():
-                            existing_owners[row[0]] = row[1]
-
-                    for lot_id in lot_ids:
-                        existing_owner = existing_owners.get(lot_id)
-                        if existing_owner is not None and str(existing_owner) != str(seller_id):
-                            raise ValueError(
-                                f"Конфликт владельца: лот {lot_id} уже принадлежит продавцу {existing_owner}"
-                            )
-
-                    cursor.executemany(
-                        '''
-                        INSERT INTO lots (id, seller_id, is_active)
-                        VALUES (?, ?, ?)
-                        ON CONFLICT(id) DO UPDATE SET seller_id=COALESCE(lots.seller_id, excluded.seller_id)
-                        ''',
-                        [(lot_id, seller_id, 0 if proj.manual_anchor_key is not None else 1) for lot_id in lot_ids],
+                        "DELETE FROM reviews WHERE raw_snapshot_id = ? AND (review_index IS NULL OR review_index < 0 OR review_index >= ?)",
+                        (snapshot_id, len(parsed_reviews)),
                     )
 
-                    cursor.executemany(
-                        '''
-                        INSERT INTO lot_snapshots (
-                            lot_id, seller_id, native_section_name,
-                            title_raw, visible_price_minor, stock, snapshot_time_utc, raw_snapshot_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(raw_snapshot_id, lot_id) DO UPDATE SET
-                        native_section_name=excluded.native_section_name,
-                        title_raw=excluded.title_raw,
-                        visible_price_minor=excluded.visible_price_minor,
-                        stock=excluded.stock,
-                        snapshot_time_utc=excluded.snapshot_time_utc
-                        ''',
-                        [
-                            (
-                                lot_id,
-                                seller_id,
-                                parsed_lots[lot_id]['section'],
-                                parsed_lots[lot_id]['title'],
-                                parsed_lots[lot_id]['price_minor'],
-                                parsed_lots[lot_id]['stock'],
-                                collected_at,
-                                snapshot_id,
-                            )
-                            for lot_id in lot_ids
-                        ],
+                    recompute_seller_lots_active(
+                        cursor,
+                        seller_id,
+                        manual_anchor_key=proj.manual_anchor_key,
+                        pre_existing_lots=pre_existing_lots,
                     )
 
-                # Связи snapshot_candidate_lots
-                if candidate_links:
-                    cursor.executemany(
-                        '''
-                        INSERT INTO snapshot_candidate_lots (
-                            raw_snapshot_id, category_text, lot_id
-                        ) VALUES (?, ?, ?)
-                        ON CONFLICT(raw_snapshot_id, category_text, lot_id) DO NOTHING
-                        ''',
-                        [(snapshot_id, cat_name, lot_id) for cat_name, lot_id in candidate_links],
-                    )
-
-                # Пакетная вставка отзывов
-                if parsed_reviews:
-                    cursor.executemany(
-                        '''
-                        INSERT INTO reviews (
-                            raw_snapshot_id, review_index, seller_id,
-                            rating, text_content, seller_reply, date_text_raw, category_text, price_minor, order_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(raw_snapshot_id, review_index) DO UPDATE SET
-                        rating=excluded.rating, text_content=excluded.text_content,
-                        seller_reply=excluded.seller_reply, date_text_raw=excluded.date_text_raw,
-                        category_text=excluded.category_text, price_minor=excluded.price_minor,
-                        order_id=excluded.order_id
-                        ''',
-                        [
-                            (
-                                snapshot_id,
-                                index,
-                                seller_id,
-                                rev['rating'],
-                                rev['text_content'],
-                                rev['seller_reply'],
-                                rev['date_text_raw'],
-                                rev['category_text'],
-                                rev['price_minor'],
-                                rev['order_id'],
-                            )
-                            for index, rev in enumerate(parsed_reviews)
-                        ],
-                    )
-
-                recompute_seller_lots_active(
-                    cursor,
-                    seller_id,
-                    manual_anchor_key=proj.manual_anchor_key,
-                    pre_existing_lots=pre_existing_lots,
-                )
-
-                conn.commit()
-                return snapshot_id
-            except Exception:
-                conn.rollback()
-                raise
-    except Exception:
-        if (
-            raw_created_by_me
-            and raw_snap_path.exists()
-            and not _has_db_snapshot_reference("seller_snapshot_v2", content_sha256, db_opened=db_opened)
-        ):
-            try:
-                raw_snap_path.unlink()
-            except OSError as unlink_err:
-                logger.warning(f"Не удалось удалить осиротевший raw-снимок {raw_snap_path}: {unlink_err}")
-        raise
+                    conn.commit()
+                    return snapshot_id
+                except Exception:
+                    conn.rollback()
+                    raise
+        except Exception:
+            if (
+                raw_created_by_me
+                and raw_snap_path.exists()
+                and not _has_db_snapshot_reference("seller_snapshot_v2", content_sha256, db_opened=db_opened)
+            ):
+                try:
+                    raw_snap_path.unlink()
+                except OSError as unlink_err:
+                    logger.warning(f"Не удалось удалить осиротевший raw-снимок {raw_snap_path}: {unlink_err}")
+            raise

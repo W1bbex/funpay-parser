@@ -1168,3 +1168,198 @@ def test_lot_is_active_invariant_when_profile_newer_than_candidate_absent(tmp_pa
             for row in conn.execute("SELECT id, is_active FROM lots WHERE seller_id=9605")
         }
     assert active_map == {10: 1, 11: 0}
+
+
+def test_json_importer_separates_lot_snapshot_time_from_ingested_time(tmp_path):
+    init_db()
+    dump_path = tmp_path / "historical.json"
+    dump_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "seller_id": "9606",
+                "username": "HistSeller",
+                "currency": "RUB",
+                "collected_at": "2024-01-03T00:00:00Z",
+                "categories": {
+                    "Steam": {
+                        "reviews": [],
+                        "candidate_lots": [
+                            {"id": "8001", "section": "Steam", "text": "Hist Lot", "price": 150.0}
+                        ],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    import_seller_json(str(dump_path))
+
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT snapshot_time_utc, ingested_at_utc FROM lot_snapshots WHERE lot_id=8001"
+        ).fetchone()
+    assert row is not None
+    assert row["snapshot_time_utc"] == "2024-01-03T00:00:00+00:00"
+    assert row["ingested_at_utc"] is not None
+    assert row["ingested_at_utc"] != row["snapshot_time_utc"]
+
+
+def test_reimport_prunes_legacy_duplicate_review_indices(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+    from funpay_analytics.models import SellerSummary
+    from funpay_analytics.storage import db
+
+    full_migrations = Path(db.MIGRATIONS_DIR)
+    pre_003_migrations = tmp_path / "pre_003_migrations"
+    pre_003_migrations.mkdir()
+    for migration in full_migrations.glob("00[12]_*.sql"):
+        (pre_003_migrations / migration.name).write_bytes(migration.read_bytes())
+
+    with monkeypatch.context() as staging:
+        staging.setattr(db, "MIGRATIONS_DIR", str(pre_003_migrations))
+        db.init_db()
+
+    payload_bytes = json.dumps(
+        {
+            "schema_version": 2,
+            "seller_id": 9607,
+            "username": "DupSeller",
+            "currency": "RUB",
+            "collected_at": "2025-02-01T00:00:00Z",
+            "total_reviews": 1,
+            "categories": {
+                "Steam": {
+                    "reviews": [{"price": 100.0, "rating": 5, "text": "Single", "date": "today"}],
+                    "candidate_lots": [],
+                }
+            },
+        }
+    ).encode("utf-8")
+    json_path = tmp_path / "single.json"
+    json_path.write_bytes(payload_bytes)
+    sha256 = hashlib.sha256(payload_bytes).hexdigest()
+
+    with db.get_db() as conn:
+        conn.execute("INSERT INTO sellers (id, name) VALUES (9607, 'DupSeller')")
+        conn.execute(
+            "INSERT INTO raw_snapshots (id, source_type, external_id, seller_id, content_sha256, parser_status) "
+            "VALUES (1, 'seller_snapshot_v2', '9607', 9607, ?, 'success')",
+            (sha256,),
+        )
+        conn.executemany(
+            "INSERT INTO reviews (raw_snapshot_id, seller_id, rating, text_content, date_text_raw, category_text, price_minor) "
+            "VALUES (1, 9607, 5, 'Single', 'today', 'Steam', 10000)",
+            [(), ()],
+        )
+        conn.commit()
+
+    db.init_db()
+    import_seller_json(str(json_path))
+    import_seller_json(str(json_path))
+
+    with db.get_db() as conn:
+        cnt = conn.execute("SELECT COUNT(*) FROM reviews WHERE raw_snapshot_id = 1").fetchone()[0]
+        summary = SellerSummary.from_db(conn, 9607)
+    assert cnt == 1
+    assert summary is not None
+    assert summary.total_reviews == 1
+    assert len(summary.categories) == 1
+    assert summary.categories[0].review_count == 1
+    assert summary.categories[0].total_rub == 100.0
+
+
+def test_concurrent_failed_import_does_not_delete_gzip_used_by_successful_peer(tmp_path):
+    import gzip
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    from funpay_analytics.storage.raw_lake import get_raw_snapshot_path
+
+    init_db()
+    json_path = tmp_path / "shared_snap.json"
+    payload_bytes = json.dumps(
+        {
+            "schema_version": 2,
+            "seller_id": 9608,
+            "username": "RaceSeller",
+            "currency": "RUB",
+            "collected_at": "2025-03-01T00:00:00Z",
+            "total_reviews": 1,
+            "categories": {
+                "Steam": {
+                    "reviews": [{"price": 100.0, "rating": 5, "text": "ok", "date": "today"}],
+                    "candidate_lots": [],
+                }
+            },
+        }
+    ).encode("utf-8")
+    json_path.write_bytes(payload_bytes)
+    expected_gz = get_raw_snapshot_path("seller_snapshot_v2", payload_bytes, "json")
+
+    marker = tmp_path / "proc_a_entered_lock.flag"
+    script = (
+        "import sqlite3, sys\n"
+        "from pathlib import Path\n"
+        "import funpay_analytics.harvest.json_importer as imp_mod\n"
+        "import funpay_analytics.storage.db as db_mod\n"
+        "timeout = float(sys.argv[2])\n"
+        "marker_arg = sys.argv[3]\n"
+        "orig_conn = db_mod.get_connection\n"
+        "def patched_conn(*, readonly=False):\n"
+        "    conn = orig_conn(readonly=readonly)\n"
+        "    conn.execute(f'PRAGMA busy_timeout = {int(timeout * 1000)}')\n"
+        "    return conn\n"
+        "db_mod.get_connection = patched_conn\n"
+        "if marker_arg:\n"
+        "    orig_save = imp_mod.save_raw_snapshot_with_status\n"
+        "    def marked_save(source_type, content, extension='json'):\n"
+        "        Path(marker_arg).write_text('1', encoding='utf-8')\n"
+        "        return orig_save(source_type, content, extension=extension)\n"
+        "    imp_mod.save_raw_snapshot_with_status = marked_save\n"
+        "imp_mod.import_seller_json(sys.argv[1])\n"
+    )
+
+    env = os.environ.copy()
+    repo_root = Path(__file__).resolve().parents[1]
+    env["PYTHONPATH"] = f"{repo_root / 'src'}{os.pathsep}{env.get('PYTHONPATH', '')}"
+
+    import time
+
+    with get_db() as holder_conn:
+        holder_conn.execute("BEGIN IMMEDIATE")
+        proc_a = subprocess.Popen(
+            [sys.executable, "-c", script, str(json_path), "0.1", str(marker)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 10.0
+        while not marker.exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        proc_b = subprocess.Popen(
+            [sys.executable, "-c", script, str(json_path), "10.0", ""],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        rc_a = proc_a.wait(timeout=15)
+        assert rc_a != 0
+        holder_conn.rollback()
+
+    rc_b = proc_b.wait(timeout=15)
+    out_b, err_b = proc_b.communicate()
+    assert rc_b == 0, out_b + err_b
+    assert expected_gz.exists()
+    assert gzip.decompress(expected_gz.read_bytes()) == payload_bytes
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT parser_status, compressed_path FROM raw_snapshots WHERE seller_id = 9608"
+        ).fetchone()
+    assert row is not None
+    assert row["parser_status"] == "success"

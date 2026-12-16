@@ -356,3 +356,95 @@ def test_mhtml_ignores_undecodable_auxiliary_part_and_rejects_missing_start(tmp_
     missing_path.write_bytes(mhtml_missing_start)
     with pytest.raises(ValueError, match="start="):
         import_orders_with_details(str(missing_path))
+
+
+def test_mhtml_without_html_parts_rejects_text_plain_fallback(tmp_path, monkeypatch):
+    from funpay_analytics.normalize.extract_own_orders import (
+        _extract_mhtml_html,
+        import_orders_with_details,
+    )
+    from funpay_analytics.storage.db import init_db
+
+    monkeypatch.setenv("FUNPAY_DB_PATH", str(tmp_path / "mhtml_no_html.sqlite3"))
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(tmp_path / "mhtml_no_html_data"))
+    init_db()
+
+    mhtml_missing_start_plain = (
+        b'MIME-Version: 1.0\r\n'
+        b'Content-Type: multipart/related; boundary="B4"; start="<missing>"\r\n\r\n'
+        b'--B4\r\n'
+        b'Content-Type: text/plain; charset="utf-8"\r\n\r\n'
+        b'<html><body><a class="tc-item"><div class="tc-order">#PLAIN1</div>'
+        b'<div class="order-desc"><div>PlainItem</div><div>Cat</div></div>'
+        b'<div class="tc-price tc-seller-sum">100.00 rub</div></a></body></html>\r\n'
+        b'--B4--\r\n'
+    )
+    missing_plain_path = tmp_path / "missing_start_plain.mhtml"
+    missing_plain_path.write_bytes(mhtml_missing_start_plain)
+    with pytest.raises(ValueError, match="start="):
+        _extract_mhtml_html(str(missing_plain_path))
+    with pytest.raises(ValueError, match="start="):
+        import_orders_with_details(str(missing_plain_path))
+
+    mhtml_no_start_plain = (
+        b'MIME-Version: 1.0\r\n'
+        b'Content-Type: multipart/related; boundary="B5"\r\n\r\n'
+        b'--B5\r\n'
+        b'Content-Type: text/plain; charset="utf-8"\r\n\r\n'
+        b'<html><body><a class="tc-item"><div class="tc-order">#PLAIN2</div>'
+        b'<div class="order-desc"><div>PlainItem</div><div>Cat</div></div>'
+        b'<div class="tc-price tc-seller-sum">100.00 rub</div></a></body></html>\r\n'
+        b'--B5--\r\n'
+    )
+    no_start_plain_path = tmp_path / "no_start_plain.mhtml"
+    no_start_plain_path.write_bytes(mhtml_no_start_plain)
+    with pytest.raises(ValueError, match="HTML"):
+        _extract_mhtml_html(str(no_start_plain_path))
+    with pytest.raises(ValueError, match="HTML"):
+        import_orders_with_details(str(no_start_plain_path))
+
+
+def test_parse_mhtml_deduplicates_raw_blob_regardless_of_filename_extension(tmp_path, monkeypatch):
+    data_dir = tmp_path / "raw_dedup_data"
+    monkeypatch.setenv("FUNPAY_DATA_DIR", str(data_dir))
+
+    plain_html = (
+        b'<!DOCTYPE html><html><body>'
+        b'<a class="tc-item" href="https://funpay.com/orders/SAME1/">'
+        b'<div class="tc-order">#SAME1</div>'
+        b'<div class="order-desc"><div>Item</div><div>Cat</div></div>'
+        b'<div class="tc-price tc-seller-sum">100.00 rub</div></a></body></html>'
+    )
+    p_html = tmp_path / "same_plain.html"
+    p_mhtml = tmp_path / "same_plain.mhtml"
+    p_html.write_bytes(plain_html)
+    p_mhtml.write_bytes(plain_html)
+
+    _, sha_1, path_1 = parse_mhtml(str(p_html))
+    _, sha_2, path_2 = parse_mhtml(str(p_mhtml))
+    assert sha_1 == sha_2
+    assert path_1 == path_2
+    assert path_1.endswith(".html.gz")
+
+    mhtml_bytes = (
+        b'MIME-Version: 1.0\r\n'
+        b'Content-Type: multipart/related; boundary="B6"\r\n\r\n'
+        b'--B6\r\nContent-Type: text/html; charset="utf-8"\r\n\r\n'
+        b'<html><body><a class="tc-item"><div class="tc-order">#SAME2</div>'
+        b'<div class="order-desc"><div>Item2</div><div>Cat</div></div>'
+        b'<div class="tc-price tc-seller-sum">200.00 rub</div></a></body></html>\r\n'
+        b'--B6--\r\n'
+    )
+    m_html = tmp_path / "same_mhtml.html"
+    m_mhtml = tmp_path / "same_mhtml.mhtml"
+    m_html.write_bytes(mhtml_bytes)
+    m_mhtml.write_bytes(mhtml_bytes)
+
+    _, m_sha_1, m_path_1 = parse_mhtml(str(m_html))
+    _, m_sha_2, m_path_2 = parse_mhtml(str(m_mhtml))
+    assert m_sha_1 == m_sha_2
+    assert m_path_1 == m_path_2
+    assert m_path_1.endswith(".mhtml.gz")
+
+    gz_files = list((data_dir / "raw" / "own_orders").glob("*.gz"))
+    assert len(gz_files) == 2

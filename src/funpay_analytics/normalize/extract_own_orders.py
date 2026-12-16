@@ -9,7 +9,9 @@ from bs4 import BeautifulSoup
 from funpay_analytics.core import to_price_minor
 from funpay_analytics.storage.db import get_db
 from funpay_analytics.storage.raw_lake import (
+    compute_content_sha256,
     get_raw_snapshot_path,
+    raw_snapshot_digest_lock,
     save_raw_snapshot,
     save_raw_snapshot_with_status,
 )
@@ -68,7 +70,15 @@ def _extract_mhtml_html(file_path):
                 cid = cid_raw.strip().strip("<>") if isinstance(cid_raw, str) else None
                 raw_html_parts.append((cid, bytes(payload), part.get_content_charset()))
 
+    has_mime_envelope = (
+        msg.is_multipart()
+        or msg.get_content_maintype() == "multipart"
+        or start_cid is not None
+        or (msg.get("MIME-Version") is not None and msg.get("Content-Type") is not None)
+    )
+
     html_part = None
+    ext = "html"
     if raw_html_parts:
         selected: tuple[bytes, str | None] | None = None
         if start_cid is not None:
@@ -82,17 +92,22 @@ def _extract_mhtml_html(file_path):
             _, raw_bytes, charset = raw_html_parts[0]
             selected = (raw_bytes, charset)
         html_part = _decode_html_bytes(selected[0], selected[1])
-
-    if not html_part:
+        if not html_part:
+            raise ValueError("В MHTML не найдена HTML часть")
+        ext = "mhtml"
+    elif has_mime_envelope:
+        if start_cid is not None:
+            raise ValueError(f"В MHTML не найдена объявленная корневая часть start={start_cid!r}")
+        raise ValueError("В MHTML не найдена HTML часть")
+    else:
         # Fallback: support plain .html files
         decoded = _decode_html_bytes(file_bytes)
         if '<a class="tc-item"' in decoded or '<html' in decoded.lower():
             html_part = decoded
+            ext = "html"
+        else:
+            raise ValueError("В MHTML не найдена HTML часть")
 
-    if not html_part:
-        raise ValueError("В MHTML не найдена HTML часть")
-
-    ext = "mhtml" if str(file_path).lower().endswith(".mhtml") else "html"
     soup = BeautifulSoup(html_part, 'html.parser')
     return soup, file_bytes, ext
 
@@ -307,72 +322,74 @@ def import_orders_with_details(file_path, allow_partial=False) -> OrderImportRes
     parser_status = 'partial' if errors else 'success'
     metadata = json.dumps({'accepted': len(valid_orders), 'rejected': len(errors)})
 
-    raw_snap_path = get_raw_snapshot_path('own_orders', file_bytes, ext)
-    content_sha256, compressed_path, raw_created_by_me = save_raw_snapshot_with_status('own_orders', file_bytes, ext)
-    db_opened = False
+    expected_sha256 = compute_content_sha256(file_bytes)
+    with raw_snapshot_digest_lock('own_orders', expected_sha256):
+        raw_snap_path = get_raw_snapshot_path('own_orders', file_bytes, ext)
+        content_sha256, compressed_path, raw_created_by_me = save_raw_snapshot_with_status('own_orders', file_bytes, ext)
+        db_opened = False
 
-    try:
-        with get_db() as conn:
-            db_opened = True
-            try:
-                cursor = conn.cursor()
-                # 1. Запись в Raw Layer
-                cursor.execute('''
-                    INSERT INTO raw_snapshots (
-                        source_type, external_id, content_sha256, compressed_path, parser_status, parser_version, metadata_json
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(source_type, external_id, content_sha256) DO UPDATE SET
-                    parser_status=excluded.parser_status, compressed_path=excluded.compressed_path,
-                    metadata_json=excluded.metadata_json
-                ''', ('own_orders', 'file', content_sha256, compressed_path, parser_status, 'v1', metadata))
-
-                cursor.execute('''
-                    SELECT id FROM raw_snapshots
-                    WHERE source_type=? AND external_id=? AND content_sha256=?
-                ''', ('own_orders', 'file', content_sha256))
-                snapshot_row = cursor.fetchone()
-                if not snapshot_row:
-                    raise Exception("Не удалось получить ID raw_snapshot")
-                snapshot_id = snapshot_row[0]
-
-                # 2. Запись заказов с привязкой к snapshot_id
-                inserted = 0
-                for order in valid_orders:
+        try:
+            with get_db() as conn:
+                db_opened = True
+                try:
+                    cursor = conn.cursor()
+                    # 1. Запись в Raw Layer
                     cursor.execute('''
-                        INSERT INTO own_orders (
-                            order_id, seller_id, title_raw, category_text, seller_total_minor, currency, raw_snapshot_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(order_id) DO UPDATE SET
-                            title_raw=excluded.title_raw,
-                            category_text=excluded.category_text,
-                            seller_total_minor=excluded.seller_total_minor,
-                            currency=excluded.currency,
-                            raw_snapshot_id=excluded.raw_snapshot_id
-                    ''', (
-                        order['order_id'],
-                        None,
-                        order['title_raw'],
-                        order['category_text'],
-                        order['seller_total_minor'],
-                        order.get('currency') or 'RUB',
-                        snapshot_id
-                    ))
-                    inserted += 1
+                        INSERT INTO raw_snapshots (
+                            source_type, external_id, content_sha256, compressed_path, parser_status, parser_version, metadata_json
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(source_type, external_id, content_sha256) DO UPDATE SET
+                        parser_status=excluded.parser_status, compressed_path=excluded.compressed_path,
+                        metadata_json=excluded.metadata_json
+                    ''', ('own_orders', 'file', content_sha256, compressed_path, parser_status, 'v1', metadata))
 
-                conn.commit()
-                return OrderImportResult(inserted, tuple(errors))
+                    cursor.execute('''
+                        SELECT id FROM raw_snapshots
+                        WHERE source_type=? AND external_id=? AND content_sha256=?
+                    ''', ('own_orders', 'file', content_sha256))
+                    snapshot_row = cursor.fetchone()
+                    if not snapshot_row:
+                        raise Exception("Не удалось получить ID raw_snapshot")
+                    snapshot_id = snapshot_row[0]
 
-            except Exception:
-                conn.rollback()
-                raise
-    except Exception:
-        if raw_created_by_me and raw_snap_path.exists() and not _has_db_own_orders_reference(content_sha256, db_opened=db_opened):
-            try:
-                raw_snap_path.unlink()
-            except OSError:
-                pass
-        raise
+                    # 2. Запись заказов с привязкой к snapshot_id
+                    inserted = 0
+                    for order in valid_orders:
+                        cursor.execute('''
+                            INSERT INTO own_orders (
+                                order_id, seller_id, title_raw, category_text, seller_total_minor, currency, raw_snapshot_id
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(order_id) DO UPDATE SET
+                                title_raw=excluded.title_raw,
+                                category_text=excluded.category_text,
+                                seller_total_minor=excluded.seller_total_minor,
+                                currency=excluded.currency,
+                                raw_snapshot_id=excluded.raw_snapshot_id
+                        ''', (
+                            order['order_id'],
+                            None,
+                            order['title_raw'],
+                            order['category_text'],
+                            order['seller_total_minor'],
+                            order.get('currency') or 'RUB',
+                            snapshot_id
+                        ))
+                        inserted += 1
+
+                    conn.commit()
+                    return OrderImportResult(inserted, tuple(errors))
+
+                except Exception:
+                    conn.rollback()
+                    raise
+        except Exception:
+            if raw_created_by_me and raw_snap_path.exists() and not _has_db_own_orders_reference(content_sha256, db_opened=db_opened):
+                try:
+                    raw_snap_path.unlink()
+                except OSError:
+                    pass
+            raise
 
 def main():
     import argparse

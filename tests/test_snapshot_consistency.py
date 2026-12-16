@@ -153,3 +153,45 @@ def test_json_and_sqlite_sum_the_same_rounded_review_prices(tmp_path):
         imported = SellerSummary.from_db(conn, 777)
     assert imported is not None
     assert direct.categories[0].total_rub == imported.categories[0].total_rub == 2.0
+
+
+@pytest.mark.parametrize(
+    ("raw_total", "expected_total"),
+    [
+        (0, 0),
+        ("7", 1),
+        (7, 7),
+        (-1, 1),
+        (True, 1),
+        (None, 1),
+    ],
+)
+def test_json_and_sqlite_agree_on_total_reviews_edge_cases(tmp_path, raw_total, expected_total):
+    init_db()
+    payload: dict[str, object] = {
+        "schema_version": 2,
+        "seller_id": 777,
+        "username": "Seller",
+        "currency": "RUB",
+        "collected_at": "2026-01-01T00:00:00Z",
+        "categories": {
+            "Steam": {
+                "reviews": [{"price": 100, "rating": 5, "text": "One", "date": "today"}],
+                "candidate_lots": [],
+            }
+        },
+    }
+    if raw_total is not None:
+        payload["total_reviews"] = raw_total
+
+    path = tmp_path / "edge_total.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    import_seller_json(path)
+
+    direct = SellerSummary.from_dict(payload)
+    with get_db() as conn:
+        imported = SellerSummary.from_db(conn, 777)
+
+    assert imported is not None
+    assert direct.total_reviews == expected_total
+    assert imported.total_reviews == expected_total

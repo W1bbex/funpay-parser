@@ -5,6 +5,7 @@ import math
 import sqlite3
 from dataclasses import dataclass
 
+from funpay_analytics.core.seller_report import parse_nonneg_int
 from funpay_analytics.core.snapshot_time import snapshot_time_key
 
 
@@ -41,9 +42,7 @@ def _extract_valid_rating(value: object) -> float | None:
 
 
 def _extract_nonneg_int(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return None
-    return value
+    return parse_nonneg_int(value)
 
 
 def _extract_disabled_lot_ids(value: object) -> frozenset[int]:
