@@ -14,8 +14,7 @@ def test_launcher_installs_own_package_before_opening_menu(tmp_path):
     repo = Path(__file__).resolve().parents[1]
     checkout = tmp_path / "fresh checkout"
     checkout.mkdir()
-    for name in ("run.bat", "pyproject.toml", "requirements.txt", "README.md", "LICENSE",
-                 "main.py", "parser.py", "utils.py", "fetch_ids.py", "show_seller.py"):
+    for name in ("run.bat", "pyproject.toml", "README.md", "LICENSE", "main.py"):
         shutil.copy2(repo / name, checkout / name)
     shutil.copytree(repo / "src", checkout / "src", ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
 
@@ -55,7 +54,7 @@ def test_launcher_installs_own_package_before_opening_menu(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     installed = subprocess.run(
         [str(checkout / ".venv" / "Scripts" / "python.exe"), "-u", "-c",
-         "from pathlib import Path; import funpay_analytics; print(Path(funpay_analytics.__file__).resolve())"],
+         "from pathlib import Path; import funpay_parser; print(Path(funpay_parser.__file__).resolve())"],
         cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", timeout=15,
     )
     assert installed.returncode == 0, installed.stdout + installed.stderr
