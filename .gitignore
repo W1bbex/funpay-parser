@@ -36,6 +36,7 @@ queue.txt
 .env*
 !.env.example
 .venv/
+.cache/
 .pytest_cache/
 .pytest_tmp*
 .mypy_cache/
