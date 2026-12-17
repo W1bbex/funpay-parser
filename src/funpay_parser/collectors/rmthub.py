@@ -55,6 +55,110 @@ def parse_rmthub_page_html(html: str) -> list[tuple[int, int]]:
     return sellers
 
 
+def _resolve_pages_to_load(target_count: int | None, pages: Sequence[int] | None) -> list[int]:
+    if pages is not None:
+        return [p for p in pages if p >= 1]
+    effective_target = 200 if target_count is None else max(1, target_count)
+    page_count = max(1, math.ceil(effective_target / 20))
+    return list(range(1, page_count + 1))
+
+
+def _merge_page_results(
+    results_by_page: dict[int, list[tuple[int, int]]],
+    *,
+    cap_limit: int | None,
+) -> tuple[tuple[int, int], ...]:
+    merged: dict[int, int] = {}
+    for page_num in sorted(results_by_page):
+        for seller_id, count in results_by_page[page_num]:
+            if seller_id in merged:
+                merged[seller_id] = max(merged[seller_id], count)
+                continue
+            if cap_limit is not None and len(merged) >= cap_limit:
+                return tuple(merged.items())
+            merged[seller_id] = count
+    return tuple(merged.items())
+
+
+class _RmtProxyPool:
+    """Async-safe proxy pool state tracking healthy, degraded, and banned proxies."""
+
+    def __init__(
+        self,
+        *,
+        proxies: Sequence[str],
+        preferred_proxies: Sequence[str],
+        allow_direct_fallback: bool,
+        rng: random.Random,
+    ) -> None:
+        self._pool = list(dict.fromkeys(p for p in proxies if p))
+        self._initial_size = len(self._pool)
+        self._good_proxies = {p for p in preferred_proxies if p in self._pool}
+        self._bad_proxies: set[str] = set()
+        self._proxy_errors: dict[str, int] = {}
+        self._outcomes: list[ProxyOutcome] = []
+        self._lock = asyncio.Lock()
+        self._rng = rng
+        self.require_proxy = bool(self._pool and not allow_direct_fallback)
+
+    @property
+    def initial_size(self) -> int:
+        return self._initial_size
+
+    async def pick(self) -> str | None:
+        """Select a proxy URL, preferring known good proxies."""
+        async with self._lock:
+            available_good = [
+                p for p in self._good_proxies if p in self._pool and p not in self._bad_proxies
+            ]
+            if available_good:
+                return self._rng.choice(available_good)
+            available = [p for p in self._pool if p not in self._bad_proxies]
+            if available:
+                return self._rng.choice(available)
+            return None
+
+    async def record_good(self, proxy_url: str, latency_ms: float) -> None:
+        """Record a successful proxy request."""
+        async with self._lock:
+            self._proxy_errors.pop(proxy_url, None)
+            self._bad_proxies.discard(proxy_url)
+            self._good_proxies.add(proxy_url)
+            self._outcomes.append(
+                ProxyOutcome(
+                    proxy_url=proxy_url,
+                    succeeded=True,
+                    latency_ms=latency_ms,
+                    banned=False,
+                )
+            )
+
+    async def record_bad(self, proxy_url: str, *, permanent: bool, error_text: str) -> None:
+        """Record a proxy failure and ban after threshold or HTTP 403."""
+        async with self._lock:
+            err_count = self._proxy_errors.get(proxy_url, 0) + 1
+            self._proxy_errors[proxy_url] = err_count
+            should_ban = permanent or err_count >= 3
+            if should_ban:
+                self._good_proxies.discard(proxy_url)
+                self._bad_proxies.add(proxy_url)
+                if proxy_url in self._pool:
+                    self._pool.remove(proxy_url)
+            self._outcomes.append(
+                ProxyOutcome(
+                    proxy_url=proxy_url,
+                    succeeded=False,
+                    latency_ms=None,
+                    banned=should_ban,
+                    error_text=error_text,
+                )
+            )
+
+    def snapshot_outcomes(self) -> tuple[ProxyOutcome, ...]:
+        """Return immutable tuple of recorded proxy outcomes."""
+        return tuple(self._outcomes)
+
+
 class RmtHubCollector:
     """Async RMTHub collector returning typed RmtHubFetchResult (implements QueueSource)."""
 
@@ -77,6 +181,103 @@ class RmtHubCollector:
         self._timeout_s = float(timeout_s)
         self._attempts_per_page = max(1, int(attempts_per_page))
 
+    async def _attempt_page_fetch(
+        self,
+        page: int,
+        url: str,
+        proxy_url: str | None,
+        attempt: int,
+        pool: _RmtProxyPool,
+    ) -> tuple[list[tuple[int, int]] | None, str | None]:
+        browser = get_browser_for_proxy(proxy_url) if proxy_url else "chrome120"
+        started = time.monotonic()
+        try:
+            async with self._session_factory(
+                proxy=proxy_url,
+                impersonate=browser,
+                timeout_s=self._timeout_s,
+            ) as client:
+                resp = await client.get(url)
+                latency_ms = (time.monotonic() - started) * 1000.0
+                if resp.status_code == 200:
+                    parsed = parse_rmthub_page_html(resp.text)
+                    if parsed:
+                        if proxy_url:
+                            await pool.record_good(proxy_url, latency_ms)
+                        logger.info(f"Страница {page} RMTHub загружена (найдено {len(parsed)} продавцов)")
+                        return parsed, None
+                    err_msg = "200 OK без ссылок продавцов (капча/Cloudflare)"
+                    permanent = False
+                elif resp.status_code == 403:
+                    err_msg = "HTTP 403 Forbidden"
+                    permanent = True
+                else:
+                    err_msg = f"HTTP {resp.status_code}"
+                    permanent = False
+
+                logger.warning(f"Страница {page}: {err_msg} (попытка {attempt}/{self._attempts_per_page})")
+                if proxy_url:
+                    await pool.record_bad(proxy_url, permanent=permanent, error_text=err_msg)
+                return None, err_msg
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            raise
+        except Exception as exc:
+            safe_err = sanitize_proxy_secrets(str(exc), proxy_url)
+            if proxy_url:
+                await pool.record_bad(proxy_url, permanent=False, error_text=safe_err)
+            logger.debug(
+                f"Ошибка при загрузке страницы {page} RMTHub (попытка {attempt}/{self._attempts_per_page}): {safe_err}"
+            )
+            return None, safe_err
+
+    async def _fetch_single_page(
+        self,
+        page: int,
+        pool: _RmtProxyPool,
+    ) -> tuple[list[tuple[int, int]], str | None]:
+        url = f"https://rmthub.com/ru/funpay?category=top_sellers&filter=all_time&page={page}"
+        last_err = "Не удалось загрузить страницу RMTHub"
+
+        for attempt in range(1, self._attempts_per_page + 1):
+            proxy_url = await pool.pick()
+            if pool.require_proxy and proxy_url is None:
+                last_err = "Все прокси исчерпаны (fail-closed)"
+                logger.error(f"Страница {page}: {last_err}")
+                return [], last_err
+
+            parsed, err = await self._attempt_page_fetch(page, url, proxy_url, attempt, pool)
+            if parsed is not None:
+                return parsed, None
+            if err is not None:
+                last_err = err
+            if attempt < self._attempts_per_page:
+                await self._sleep(0.5)
+
+        return [], last_err
+
+    async def _run_page_worker(
+        self,
+        page_queue: asyncio.Queue[int],
+        pool: _RmtProxyPool,
+        results_lock: asyncio.Lock,
+        results_by_page: dict[int, list[tuple[int, int]]],
+        failed_pages: dict[int, str],
+    ) -> None:
+        while True:
+            try:
+                page_num = page_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            try:
+                sellers_page, err = await self._fetch_single_page(page_num, pool)
+                async with results_lock:
+                    if sellers_page:
+                        results_by_page[page_num] = sellers_page
+                    else:
+                        failed_pages[page_num] = err or "Unknown RMTHub error"
+            finally:
+                page_queue.task_done()
+
     async def fetch_top_sellers(
         self,
         *,
@@ -87,169 +288,32 @@ class RmtHubCollector:
         allow_direct_fallback: bool = False,
     ) -> RmtHubFetchResult:
         """Fetch top sellers across RMTHub leaderboard pages."""
-        if pages is not None:
-            pages_to_load = [p for p in pages if p >= 1]
-        else:
-            effective_target = 200 if target_count is None else max(1, target_count)
-            page_count = max(1, math.ceil(effective_target / 20))
-            pages_to_load = list(range(1, page_count + 1))
-
+        pages_to_load = _resolve_pages_to_load(target_count, pages)
         if not pages_to_load:
             return RmtHubFetchResult(sellers=(), failed_pages={}, proxy_outcomes=())
 
-        pool = list(dict.fromkeys(p for p in proxies if p))
-        good_proxies = set(p for p in preferred_proxies if p in pool)
-        bad_proxies: set[str] = set()
-        require_proxy = bool(pool and not allow_direct_fallback)
-
-        if require_proxy and not pool:
-            return RmtHubFetchResult(
-                sellers=(),
-                failed_pages={p: "Нет доступных прокси для RMTHub (fail-closed)" for p in pages_to_load},
-                proxy_outcomes=(),
-            )
-
-        state_lock = asyncio.Lock()
-        proxy_errors: dict[str, int] = {}
-        outcomes: list[ProxyOutcome] = []
-        results_by_page: dict[int, list[tuple[int, int]]] = {}
-        failed_pages: dict[int, str] = {}
-
-        async def _pick_proxy() -> str | None:
-            async with state_lock:
-                available_good = [p for p in good_proxies if p in pool and p not in bad_proxies]
-                if available_good:
-                    return self._rng.choice(available_good)
-                available = [p for p in pool if p not in bad_proxies]
-                if available:
-                    return self._rng.choice(available)
-                return None
-
-        async def _record_good(proxy_url: str, latency_ms: float) -> None:
-            async with state_lock:
-                proxy_errors.pop(proxy_url, None)
-                bad_proxies.discard(proxy_url)
-                good_proxies.add(proxy_url)
-                outcomes.append(
-                    ProxyOutcome(
-                        proxy_url=proxy_url,
-                        succeeded=True,
-                        latency_ms=latency_ms,
-                        banned=False,
-                    )
-                )
-
-        async def _record_bad(proxy_url: str, *, permanent: bool, error_text: str) -> None:
-            async with state_lock:
-                err_count = proxy_errors.get(proxy_url, 0) + 1
-                proxy_errors[proxy_url] = err_count
-                should_ban = permanent or err_count >= 3
-                if should_ban:
-                    good_proxies.discard(proxy_url)
-                    bad_proxies.add(proxy_url)
-                    if proxy_url in pool:
-                        pool.remove(proxy_url)
-                outcomes.append(
-                    ProxyOutcome(
-                        proxy_url=proxy_url,
-                        succeeded=False,
-                        latency_ms=None,
-                        banned=should_ban,
-                        error_text=error_text,
-                    )
-                )
-
-        async def _fetch_single_page(page: int) -> tuple[list[tuple[int, int]], str | None]:
-            url = f"https://rmthub.com/ru/funpay?category=top_sellers&filter=all_time&page={page}"
-            last_err = "Не удалось загрузить страницу RMTHub"
-
-            for attempt in range(1, self._attempts_per_page + 1):
-                proxy_url = await _pick_proxy()
-                if require_proxy and proxy_url is None:
-                    last_err = "Все прокси исчерпаны (fail-closed)"
-                    logger.error(f"Страница {page}: {last_err}")
-                    return [], last_err
-
-                browser = get_browser_for_proxy(proxy_url) if proxy_url else "chrome120"
-                started = time.monotonic()
-                try:
-                    async with self._session_factory(
-                        proxy=proxy_url,
-                        impersonate=browser,
-                        timeout_s=self._timeout_s,
-                    ) as client:
-                        resp = await client.get(url)
-                        latency_ms = (time.monotonic() - started) * 1000.0
-                        if resp.status_code == 200:
-                            parsed = parse_rmthub_page_html(resp.text)
-                            if parsed:
-                                if proxy_url:
-                                    await _record_good(proxy_url, latency_ms)
-                                logger.info(
-                                    f"Страница {page} RMTHub загружена (найдено {len(parsed)} продавцов)"
-                                )
-                                return parsed, None
-
-                            last_err = "200 OK без ссылок продавцов (капча/Cloudflare)"
-                            logger.warning(
-                                f"Страница {page}: {last_err} (попытка {attempt}/{self._attempts_per_page})"
-                            )
-                            if proxy_url:
-                                await _record_bad(proxy_url, permanent=False, error_text=last_err)
-                        elif resp.status_code == 403:
-                            last_err = "HTTP 403 Forbidden"
-                            logger.warning(
-                                f"Страница {page}: {last_err} (попытка {attempt}/{self._attempts_per_page})"
-                            )
-                            if proxy_url:
-                                await _record_bad(proxy_url, permanent=True, error_text=last_err)
-                        else:
-                            last_err = f"HTTP {resp.status_code}"
-                            logger.warning(
-                                f"Страница {page}: {last_err} (попытка {attempt}/{self._attempts_per_page})"
-                            )
-                            if proxy_url:
-                                await _record_bad(proxy_url, permanent=False, error_text=last_err)
-                except (asyncio.CancelledError, KeyboardInterrupt):
-                    raise
-                except Exception as exc:
-                    safe_err = sanitize_proxy_secrets(str(exc), proxy_url)
-                    last_err = safe_err
-                    if proxy_url:
-                        await _record_bad(proxy_url, permanent=False, error_text=safe_err)
-                    logger.debug(
-                        f"Ошибка при загрузке страницы {page} RMTHub (попытка {attempt}/{self._attempts_per_page}): {safe_err}"
-                    )
-
-                if attempt < self._attempts_per_page:
-                    await self._sleep(0.5)
-
-            return [], last_err
-
+        pool = _RmtProxyPool(
+            proxies=proxies,
+            preferred_proxies=preferred_proxies,
+            allow_direct_fallback=allow_direct_fallback,
+            rng=self._rng,
+        )
         page_queue: asyncio.Queue[int] = asyncio.Queue()
         for page_num in pages_to_load:
             page_queue.put_nowait(page_num)
 
-        async def _worker() -> None:
-            while True:
-                try:
-                    page_num = page_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    return
-                try:
-                    sellers_page, err = await _fetch_single_page(page_num)
-                    async with state_lock:
-                        if sellers_page:
-                            results_by_page[page_num] = sellers_page
-                        else:
-                            failed_pages[page_num] = err or "Unknown RMTHub error"
-                finally:
-                    page_queue.task_done()
+        results_lock = asyncio.Lock()
+        results_by_page: dict[int, list[tuple[int, int]]] = {}
+        failed_pages: dict[int, str] = {}
 
-        worker_count = min(self._max_workers, len(pool)) if pool else 1
+        worker_count = min(self._max_workers, pool.initial_size) if pool.initial_size else 1
         worker_count = min(worker_count, len(pages_to_load))
-        workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
-
+        workers = [
+            asyncio.create_task(
+                self._run_page_worker(page_queue, pool, results_lock, results_by_page, failed_pages)
+            )
+            for _ in range(worker_count)
+        ]
         try:
             await asyncio.gather(*workers)
         except BaseException:
@@ -259,23 +323,11 @@ class RmtHubCollector:
             await asyncio.gather(*workers, return_exceptions=True)
             raise
 
-        merged: dict[int, int] = {}
         cap_limit = target_count if (pages is None and target_count is not None) else None
-        for page_num in sorted(results_by_page):
-            for seller_id, count in results_by_page[page_num]:
-                if seller_id in merged:
-                    merged[seller_id] = max(merged[seller_id], count)
-                    continue
-                if cap_limit is not None and len(merged) >= cap_limit:
-                    break
-                merged[seller_id] = count
-            if cap_limit is not None and len(merged) >= cap_limit:
-                break
-
         return RmtHubFetchResult(
-            sellers=tuple(merged.items()),
+            sellers=_merge_page_results(results_by_page, cap_limit=cap_limit),
             failed_pages=dict(sorted(failed_pages.items())),
-            proxy_outcomes=tuple(outcomes),
+            proxy_outcomes=pool.snapshot_outcomes(),
         )
 
 

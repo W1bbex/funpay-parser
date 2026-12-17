@@ -79,14 +79,11 @@ def _normalize_category(value: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", "", value)).casefold().strip()
 
 
-def match_and_filter_lots(
+def _group_lots_by_category(
     active_lots: Sequence[ParsedLot],
-    reviews_by_category: Mapping[str, Sequence[ParsedReview]],
-) -> tuple[CategoryData, ...]:
-    """Match active seller lots to review categories and filter by price signals."""
-    known_categories = list(reviews_by_category.keys())
+    known_categories: Sequence[str],
+) -> dict[str, list[ParsedLot]]:
     grouped_lots: dict[str, list[ParsedLot]] = {cat: [] for cat in known_categories}
-
     matchers: list[tuple[str, str, re.Pattern[str] | None, re.Pattern[str] | None]] = []
     for cat in known_categories:
         cat_fold = _fold_category(cat)
@@ -122,69 +119,78 @@ def match_and_filter_lots(
         if norm_matches:
             grouped_lots[max(norm_matches, key=len)].append(lot)
 
-    results: list[CategoryData] = []
-    for cat_name in known_categories:
-        cat_reviews = tuple(reviews_by_category[cat_name])
-        cat_lots = grouped_lots[cat_name]
+    return grouped_lots
 
-        intervals: set[tuple[Decimal, Decimal]] = set()
-        exact_targets: set[Decimal] = set()
-        for rev in cat_reviews:
-            price_dec = _price_minor_to_decimal(rev.price_minor)
-            if price_dec is None:
-                continue
-            iv = get_review_interval(price_dec)
-            if iv is not None:
-                intervals.add(iv)
-            else:
-                exact_targets.add(price_dec.normalize())
 
-        if not intervals and not exact_targets:
-            results.append(
-                CategoryData(
-                    name=cat_name,
-                    reviews=cat_reviews,
-                    candidate_lots=tuple(cat_lots),
-                    lot_filter_status=LotFilterStatus.UNFILTERED_NO_VALID_PRICES,
-                )
-            )
+def _filter_category_lots(
+    cat_name: str,
+    cat_reviews: tuple[ParsedReview, ...],
+    cat_lots: Sequence[ParsedLot],
+) -> CategoryData:
+    intervals: set[tuple[Decimal, Decimal]] = set()
+    exact_targets: set[Decimal] = set()
+    for rev in cat_reviews:
+        price_dec = _price_minor_to_decimal(rev.price_minor)
+        if price_dec is None:
             continue
-
-        sorted_intervals = sorted(intervals)
-        sorted_exact = sorted(exact_targets)
-        price_cache: dict[Decimal, bool] = {}
-        filtered_lots: list[ParsedLot] = []
-
-        for lot in cat_lots:
-            lot_price = _price_minor_to_decimal(lot.price_minor)
-            if lot_price is None:
-                continue
-            matched = price_cache.get(lot_price)
-            if matched is None:
-                matched = any(
-                    is_candidate(lot_price, lower, upper) for lower, upper in sorted_intervals
-                ) or any(is_exact_candidate(lot_price, target) for target in sorted_exact)
-                price_cache[lot_price] = matched
-            if matched:
-                filtered_lots.append(lot)
-
-        if intervals and exact_targets:
-            status = LotFilterStatus.FILTERED_MIXED
-        elif intervals:
-            status = LotFilterStatus.FILTERED_BUCKETS
+        iv = get_review_interval(price_dec)
+        if iv is not None:
+            intervals.add(iv)
         else:
-            status = LotFilterStatus.FILTERED_EXACT
+            exact_targets.add(price_dec.normalize())
 
-        results.append(
-            CategoryData(
-                name=cat_name,
-                reviews=cat_reviews,
-                candidate_lots=tuple(filtered_lots),
-                lot_filter_status=status,
-            )
+    if not intervals and not exact_targets:
+        return CategoryData(
+            name=cat_name,
+            reviews=cat_reviews,
+            candidate_lots=tuple(cat_lots),
+            lot_filter_status=LotFilterStatus.UNFILTERED_NO_VALID_PRICES,
         )
 
-    return tuple(results)
+    sorted_intervals = sorted(intervals)
+    sorted_exact = sorted(exact_targets)
+    price_cache: dict[Decimal, bool] = {}
+    filtered_lots: list[ParsedLot] = []
+
+    for lot in cat_lots:
+        lot_price = _price_minor_to_decimal(lot.price_minor)
+        if lot_price is None:
+            continue
+        matched = price_cache.get(lot_price)
+        if matched is None:
+            matched = any(
+                is_candidate(lot_price, lower, upper) for lower, upper in sorted_intervals
+            ) or any(is_exact_candidate(lot_price, target) for target in sorted_exact)
+            price_cache[lot_price] = matched
+        if matched:
+            filtered_lots.append(lot)
+
+    if intervals and exact_targets:
+        status = LotFilterStatus.FILTERED_MIXED
+    elif intervals:
+        status = LotFilterStatus.FILTERED_BUCKETS
+    else:
+        status = LotFilterStatus.FILTERED_EXACT
+
+    return CategoryData(
+        name=cat_name,
+        reviews=cat_reviews,
+        candidate_lots=tuple(filtered_lots),
+        lot_filter_status=status,
+    )
+
+
+def match_and_filter_lots(
+    active_lots: Sequence[ParsedLot],
+    reviews_by_category: Mapping[str, Sequence[ParsedReview]],
+) -> tuple[CategoryData, ...]:
+    """Match active seller lots to review categories and filter by price signals."""
+    known_categories = list(reviews_by_category.keys())
+    grouped_lots = _group_lots_by_category(active_lots, known_categories)
+    return tuple(
+        _filter_category_lots(cat_name, tuple(reviews_by_category[cat_name]), grouped_lots[cat_name])
+        for cat_name in known_categories
+    )
 
 
 __all__ = [

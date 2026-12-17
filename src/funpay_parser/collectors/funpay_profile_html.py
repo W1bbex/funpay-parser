@@ -90,106 +90,130 @@ def _parse_offer_id(raw_id: object, raw_source: object) -> int | None:
     return None
 
 
+def _parse_offer_price_minor(offer: object) -> int | None:
+    price_obj = getattr(offer, "price", None)
+    price_val = getattr(price_obj, "value", None) if price_obj is not None else None
+    if price_val is None:
+        return None
+    try:
+        dec = Decimal(str(price_val))
+    except (InvalidOperation, ValueError):
+        return None
+    if not dec.is_finite() or dec < 0:
+        return None
+    return decimal_to_minor(dec)
+
+
+def _parse_single_profile_offer(
+    offer: object,
+    *,
+    section_name: str,
+    cat_id: int,
+) -> ParsedLot | None:
+    offer_id = getattr(offer, "id", None)
+    if offer_id is None:
+        return None
+    raw_source = getattr(offer, "raw_source", None)
+    lot_id = _parse_offer_id(offer_id, raw_source)
+    if lot_id is None:
+        return None
+
+    raw_amount = getattr(offer, "amount", None)
+    stock_val = raw_amount if (type(raw_amount) is int and raw_amount >= 0) else None
+    raw_title = getattr(offer, "title", None)
+    title = str(raw_title) if isinstance(raw_title, str) and raw_title else "Лот"
+    raw_auto = getattr(offer, "auto_delivery", None)
+    auto_delivery = bool(raw_auto) if isinstance(raw_auto, bool) else None
+    is_disabled = getattr(offer, "disabled", None) is True
+
+    return ParsedLot(
+        lot_id=lot_id,
+        section_name=section_name,
+        title=title,
+        price_minor=_parse_offer_price_minor(offer),
+        stock=stock_val,
+        category_id=str(cat_id),
+        data_s_decimal=_extract_data_s(raw_source),
+        auto_delivery=auto_delivery,
+        is_disabled=is_disabled,
+    )
+
+
+def _extract_profile_lots(
+    offers_map: object,
+    section_by_space: dict[tuple[str, int], str],
+    section_by_cat: dict[int, str],
+) -> tuple[tuple[ParsedLot, ...], int]:
+    if not hasattr(offers_map, "items"):
+        return (), 0
+
+    parsed_lots: dict[int, ParsedLot] = {}
+    skipped_offers_count = 0
+
+    for subcat_key, categories in offers_map.items():
+        if not categories or not hasattr(categories, "items"):
+            continue
+        space = "chips" if "chips" in str(subcat_key).lower() else "lots"
+        for raw_cat_id, offers_list in categories.items():
+            if not offers_list:
+                continue
+            cat_id = int(raw_cat_id)
+            section_name = section_by_space.get(
+                (space, cat_id),
+                section_by_cat.get(cat_id, "Unknown"),
+            )
+            for offer in offers_list:
+                lot = _parse_single_profile_offer(offer, section_name=section_name, cat_id=cat_id)
+                if lot is None:
+                    skipped_offers_count += 1
+                    continue
+                parsed_lots[lot.lot_id] = lot
+
+    return tuple(parsed_lots.values()), skipped_offers_count
+
+
+def _extract_rating_info(rating_obj: object) -> tuple[float | None, int]:
+    if rating_obj is None:
+        return None, 0
+    raw_stars = getattr(rating_obj, "stars", None)
+    rating = float(raw_stars) if (isinstance(raw_stars, (int, float)) and not isinstance(raw_stars, bool)) else None
+    raw_revs = getattr(rating_obj, "reviews_amount", None)
+    reviews_count = raw_revs if (type(raw_revs) is int and raw_revs >= 0) else 0
+    return rating, reviews_count
+
+
+def _optional_trimmed_str(obj: object, attr: str) -> str | None:
+    raw = getattr(obj, attr, None)
+    return str(raw) if isinstance(raw, str) and raw.strip() else None
+
+
 def parse_profile_html(html_content: str, *, observed_at_utc: datetime) -> ParsedProfileHtml:
     """Parse saved FunPay seller profile HTML into a pure ParsedProfileHtml model."""
     try:
         profile_data = ProfilePageParser(html_content).parse()
     except ParsingError as exc:
         raise ValueError(f"Не удалось определить ID продавца из HTML: {exc}") from exc
+
     raw_seller_id = getattr(profile_data, "user_id", None)
     if type(raw_seller_id) is not int or raw_seller_id <= 0:
         raise ValueError("Не удалось определить ID продавца из HTML")
-    seller_id = raw_seller_id
 
     section_by_space, section_by_cat = _extract_section_names(html_content)
-
-    parsed_lots: dict[int, ParsedLot] = {}
-    skipped_offers_count = 0
-    offers_map = getattr(profile_data, "offers", None) or {}
-
-    if hasattr(offers_map, "items"):
-        for subcat_key, categories in offers_map.items():
-            if not categories or not hasattr(categories, "items"):
-                continue
-            space = "chips" if "chips" in str(subcat_key).lower() else "lots"
-            for raw_cat_id, offers_list in categories.items():
-                if not offers_list:
-                    continue
-                cat_id = int(raw_cat_id)
-                section_name = section_by_space.get(
-                    (space, cat_id),
-                    section_by_cat.get(cat_id, "Unknown"),
-                )
-                for offer in offers_list:
-                    offer_id = getattr(offer, "id", None)
-                    raw_source = getattr(offer, "raw_source", None)
-                    if offer_id is None:
-                        skipped_offers_count += 1
-                        continue
-                    lot_id = _parse_offer_id(offer_id, raw_source)
-                    if lot_id is None:
-                        skipped_offers_count += 1
-                        continue
-
-                    price_obj = getattr(offer, "price", None)
-                    price_val = getattr(price_obj, "value", None) if price_obj is not None else None
-                    price_minor: int | None = None
-                    if price_val is not None:
-                        try:
-                            dec = Decimal(str(price_val))
-                            if dec.is_finite() and dec >= 0:
-                                price_minor = decimal_to_minor(dec)
-                        except (InvalidOperation, ValueError):
-                            price_minor = None
-
-                    raw_amount = getattr(offer, "amount", None)
-                    stock_val = raw_amount if (type(raw_amount) is int and raw_amount >= 0) else None
-                    raw_title = getattr(offer, "title", None)
-                    title = str(raw_title) if isinstance(raw_title, str) and raw_title else "Лот"
-                    raw_auto = getattr(offer, "auto_delivery", None)
-                    auto_delivery = bool(raw_auto) if isinstance(raw_auto, bool) else None
-                    is_disabled = getattr(offer, "disabled", None) is True
-
-                    parsed_lots[lot_id] = ParsedLot(
-                        lot_id=lot_id,
-                        section_name=section_name,
-                        title=title,
-                        price_minor=price_minor,
-                        stock=stock_val,
-                        category_id=str(cat_id),
-                        data_s_decimal=_extract_data_s(raw_source),
-                        auto_delivery=auto_delivery,
-                        is_disabled=is_disabled,
-                    )
-
-    raw_username = getattr(profile_data, "username", None)
-    username = str(raw_username) if isinstance(raw_username, str) and raw_username.strip() else None
-
-    raw_status = getattr(profile_data, "status_text", None)
-    status_text = str(raw_status) if isinstance(raw_status, str) and raw_status.strip() else None
-
-    raw_reg = getattr(profile_data, "registration_date_text", None)
-    registered_at_text = str(raw_reg) if isinstance(raw_reg, str) and raw_reg.strip() else None
-
-    rating_obj = getattr(profile_data, "rating", None)
-    rating: float | None = None
-    reviews_count = 0
-    if rating_obj is not None:
-        raw_stars = getattr(rating_obj, "stars", None)
-        if isinstance(raw_stars, (int, float)) and not isinstance(raw_stars, bool):
-            rating = float(raw_stars)
-        raw_revs = getattr(rating_obj, "reviews_amount", None)
-        if type(raw_revs) is int and raw_revs >= 0:
-            reviews_count = raw_revs
+    lots, skipped_offers_count = _extract_profile_lots(
+        getattr(profile_data, "offers", None) or {},
+        section_by_space,
+        section_by_cat,
+    )
+    rating, reviews_count = _extract_rating_info(getattr(profile_data, "rating", None))
 
     return ParsedProfileHtml(
-        seller_id=seller_id,
-        username=username,
-        status_text=status_text,
-        registered_at_text=registered_at_text,
+        seller_id=raw_seller_id,
+        username=_optional_trimmed_str(profile_data, "username"),
+        status_text=_optional_trimmed_str(profile_data, "status_text"),
+        registered_at_text=_optional_trimmed_str(profile_data, "registration_date_text"),
         rating=rating,
         reviews_count=reviews_count,
-        lots=tuple(parsed_lots.values()),
+        lots=lots,
         observed_at_utc=ensure_utc(observed_at_utc),
         skipped_offers_count=skipped_offers_count,
     )
