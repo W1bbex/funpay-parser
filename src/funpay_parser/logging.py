@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import ipaddress
 from pathlib import Path
 import re
 import sys
 
 from loguru import logger
+
+from funpay_parser.domain.parsing import split_four_part_proxy
 
 LOG_FORMAT = (
     "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | "
@@ -17,46 +18,6 @@ LOG_FORMAT = (
 )
 
 _CREDENTIALS_URL_RE = re.compile(r"([a-zA-Z0-9+.-]+://)([^:@/\s]+):([^@/\s]+)@")
-_HOSTNAME_RE = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?")
-
-
-def _is_valid_port(val: str) -> bool:
-    return val.isascii() and val.isdigit() and 1 <= int(val) <= 65535
-
-
-def _is_ipv4(val: str) -> bool:
-    try:
-        ipaddress.IPv4Address(val)
-        return True
-    except ValueError:
-        return False
-
-
-def _is_hostname(val: str) -> bool:
-    if not val or val.isdigit() or len(val) > 253:
-        return False
-    return bool(_HOSTNAME_RE.fullmatch(val))
-
-
-def _split_four_part_host_port(parts: list[str]) -> tuple[str, str]:
-    """Extract (host, port) from either ip:port:user:pass or user:pass:ip:port."""
-    p0, p1, p2, p3 = parts
-    if _is_ipv4(p0) and _is_valid_port(p1):
-        return p0, p1
-    if _is_ipv4(p2) and _is_valid_port(p3):
-        return p2, p3
-
-    p0_host = "." in p0 and _is_hostname(p0) and _is_valid_port(p1)
-    p2_host = "." in p2 and _is_hostname(p2) and _is_valid_port(p3)
-    if p0_host and not p2_host:
-        return p0, p1
-    if p2_host and not p0_host:
-        return p2, p3
-    if _is_valid_port(p1) and not _is_valid_port(p3):
-        return p0, p1
-    if _is_valid_port(p3) and not _is_valid_port(p1):
-        return p2, p3
-    return p0, p1
 
 
 def hide_proxy_credentials(url: str | None) -> str:
@@ -68,7 +29,7 @@ def hide_proxy_credentials(url: str | None) -> str:
         return clean.split("@")[-1]
     parts = clean.split(":")
     if len(parts) == 4:
-        host, port = _split_four_part_host_port(parts)
+        host, port, _, _ = split_four_part_proxy(parts)
         return f"{host}:{port}"
     return clean
 

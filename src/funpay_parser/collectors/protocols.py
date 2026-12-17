@@ -7,7 +7,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from funpay_parser.domain.models import ParsedOwnOrder, ScrapedSeller
+from funpay_parser.domain.models import ParsedOwnOrder, ProxyPingResult, ScrapedSeller
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,17 +18,6 @@ class ProxyOutcome:
     succeeded: bool
     latency_ms: float | None = None
     banned: bool = False
-    error_text: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ProxyPingResult:
-    """Latency probe result returned by ProxyRanker."""
-
-    proxy_url: str
-    display_name: str
-    latency_ms: float | None
-    succeeded: bool
     error_text: str | None = None
 
 

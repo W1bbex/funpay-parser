@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from funpay_parser.domain.errors import SellerNotFoundError
 from funpay_parser.domain.lot_filter import (
     get_review_interval,
     is_candidate,
@@ -20,7 +21,9 @@ from funpay_parser.domain.models import (
     ParsedProfileHtml,
     ParsedReview,
     ProxyHealthRecord,
+    ProxyPingResult,
     ProxyScope,
+    ProxyStatusSummary,
     RunItem,
     RunItemStatus,
     ScrapedSeller,
@@ -38,6 +41,12 @@ from funpay_parser.domain.money import (
     parse_price,
     sum_minor,
     to_price_minor,
+)
+from funpay_parser.domain.parsing import (
+    extract_seller_id,
+    normalize_proxy,
+    parse_proxies_text,
+    split_four_part_proxy,
 )
 from funpay_parser.domain.time_utils import (
     ensure_utc,
@@ -59,7 +68,9 @@ __all__ = [
     "ParsedProfileHtml",
     "ParsedReview",
     "ProxyHealthRecord",
+    "ProxyPingResult",
     "ProxyScope",
+    "ProxyStatusSummary",
     "RunItem",
     "RunItemStatus",
     "ScrapeRun",
@@ -67,19 +78,24 @@ __all__ = [
     "ScrapeRunStatus",
     "ScrapedSeller",
     "SellerCard",
+    "SellerNotFoundError",
     "SnapshotStatus",
     "decimal_to_minor",
     "ensure_utc",
     "extract_price_and_currency",
+    "extract_seller_id",
     "get_review_interval",
     "is_candidate",
     "is_exact_candidate",
     "match_and_filter_lots",
     "minor_to_major",
     "normalize_currency",
+    "normalize_proxy",
     "parse_price",
+    "parse_proxies_text",
     "parse_snapshot_time",
     "snapshot_time_key",
+    "split_four_part_proxy",
     "sum_minor",
     "to_price_minor",
     "utc_now",

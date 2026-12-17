@@ -184,6 +184,27 @@ class FailedPage:
 
 
 @dataclass(frozen=True, slots=True)
+class ProxyPingResult:
+    """Latency probe result for a proxy URL."""
+
+    proxy_url: str
+    display_name: str
+    latency_ms: float | None
+    succeeded: bool
+    error_text: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ProxyStatusSummary:
+    """Summary of configured proxies and their SQLite health counts."""
+
+    proxies_file: str
+    configured_proxies: tuple[str, ...]
+    healthy_count: int
+    banned_count: int
+
+
+@dataclass(frozen=True, slots=True)
 class ProxyHealthRecord:
     """Persisted proxy health and latency measurement for a scope."""
 
@@ -285,7 +306,9 @@ __all__ = [
     "ParsedProfileHtml",
     "ParsedReview",
     "ProxyHealthRecord",
+    "ProxyPingResult",
     "ProxyScope",
+    "ProxyStatusSummary",
     "RunItem",
     "RunItemStatus",
     "ScrapeRun",
