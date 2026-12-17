@@ -770,25 +770,35 @@ class ScrapeService:
         )
         return True
 
-    async def _handle_run_interruption(
+    async def _abort_run(
         self,
         ctx: _RunExecutionContext,
-        workers: list[asyncio.Task[None]],
+        workers: Sequence[asyncio.Task[None]],
+        *,
+        status: ScrapeRunStatus,
+        log_message: str,
     ) -> None:
         ctx.cancel_event.set()
         for task in workers:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
         # Drain any single in-flight DB thread call inside db_op_lock before resetting status.
-        with ctx.db_op_lock:
-            self._runs_repo.requeue_in_progress(ctx.run_id, updated_at_utc=ensure_utc(self._now()))
-            self._runs_repo.finish_run(
-                ctx.run_id,
-                status=ScrapeRunStatus.INTERRUPTED,
-                finished_at_utc=ensure_utc(self._now()),
+        try:
+            with ctx.db_op_lock:
+                now_ts = ensure_utc(self._now())
+                self._runs_repo.requeue_in_progress(ctx.run_id, updated_at_utc=now_ts)
+                self._runs_repo.finish_run(
+                    ctx.run_id,
+                    status=status,
+                    finished_at_utc=now_ts,
+                )
+        except Exception as cleanup_exc:
+            logger.error(
+                f"Не удалось завершить аварийную очистку запуска #{ctx.run_id}: {cleanup_exc}"
             )
-        logger.warning(f"Запуск #{ctx.run_id} прерван пользователем; прогресс сохранён в SQLite.")
+        logger.warning(log_message)
 
     async def _finalize_run(self, ctx: _RunExecutionContext) -> ScrapeRunResult:
         final_items = await asyncio.to_thread(self._runs_repo.list_items, ctx.run_id)
@@ -847,23 +857,12 @@ class ScrapeService:
     ) -> ScrapeRunResult:
         eff_concurrency = self._resolve_concurrency(max_concurrency)
         await asyncio.to_thread(self._runs_repo.mark_run_running, run_id)
-        await asyncio.to_thread(self._runs_repo.requeue_in_progress, run_id)
-        all_items = await asyncio.to_thread(self._runs_repo.list_items, run_id)
-        worker_proxies = await self._resolve_worker_proxies(
-            run_id,
-            eff_concurrency=eff_concurrency,
-            allow_direct_fallback=allow_direct_fallback,
-        )
-        ctx = _RunExecutionContext(
-            run_id=run_id,
-            total_items=len(all_items),
-            max_reviews=max_reviews,
-            max_snapshot_age_seconds=max_snapshot_age_seconds,
-            on_progress=on_progress,
-            completed_so_far=sum(1 for it in all_items if it.status is not RunItemStatus.PENDING),
-        )
+
+        ctx: _RunExecutionContext | None = None
+        workers: list[asyncio.Task[None]] = []
 
         async def _worker(worker_proxy: str | None) -> None:
+            assert ctx is not None
             while not ctx.cancel_event.is_set():
                 ok_claim, claimed = await ctx.run_db_op(
                     lambda: self._runs_repo.claim_pending_items(
@@ -877,14 +876,62 @@ class ScrapeService:
                 if not await self._process_claimed_item(ctx, claimed[0].seller_id, worker_proxy):
                     return
 
-        workers = [asyncio.create_task(_worker(p)) for p in worker_proxies]
         try:
+            await asyncio.to_thread(self._runs_repo.requeue_in_progress, run_id)
+            all_items = await asyncio.to_thread(self._runs_repo.list_items, run_id)
+            worker_proxies = await self._resolve_worker_proxies(
+                run_id,
+                eff_concurrency=eff_concurrency,
+                allow_direct_fallback=allow_direct_fallback,
+            )
+            ctx = _RunExecutionContext(
+                run_id=run_id,
+                total_items=len(all_items),
+                max_reviews=max_reviews,
+                max_snapshot_age_seconds=max_snapshot_age_seconds,
+                on_progress=on_progress,
+                completed_so_far=sum(1 for it in all_items if it.status is not RunItemStatus.PENDING),
+            )
+            workers = [asyncio.create_task(_worker(p)) for p in worker_proxies]
             await asyncio.gather(*workers)
+            return await self._finalize_run(ctx)
         except (asyncio.CancelledError, KeyboardInterrupt):
-            await self._handle_run_interruption(ctx, workers)
+            if ctx is not None:
+                await self._abort_run(
+                    ctx,
+                    workers,
+                    status=ScrapeRunStatus.INTERRUPTED,
+                    log_message=f"Запуск #{run_id} прерван пользователем; прогресс сохранён в SQLite.",
+                )
+            else:
+                try:
+                    self._runs_repo.finish_run(
+                        run_id,
+                        status=ScrapeRunStatus.INTERRUPTED,
+                        finished_at_utc=ensure_utc(self._now()),
+                    )
+                except Exception as cleanup_exc:
+                    logger.error(f"Не удалось завершить аварийную очистку запуска #{run_id}: {cleanup_exc}")
             raise
-
-        return await self._finalize_run(ctx)
+        except Exception as exc:
+            if ctx is not None:
+                await self._abort_run(
+                    ctx,
+                    workers,
+                    status=ScrapeRunStatus.FAILED,
+                    log_message=f"Запуск #{run_id} аварийно остановлен из-за ошибки: {sanitize_proxy_secrets(str(exc))}",
+                )
+            else:
+                try:
+                    await asyncio.to_thread(
+                        self._runs_repo.finish_run,
+                        run_id,
+                        status=ScrapeRunStatus.FAILED,
+                        finished_at_utc=ensure_utc(self._now()),
+                    )
+                except Exception as cleanup_exc:
+                    logger.error(f"Не удалось завершить аварийную очистку запуска #{run_id}: {cleanup_exc}")
+            raise
 
 
 __all__ = ["ScrapeProgressEvent", "ScrapeService"]

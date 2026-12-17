@@ -517,3 +517,128 @@ def test_retry_run_recovers_empty_rmthub_run_clears_failed_pages_respects_cap_an
     assert run3_res.status is ScrapeRunStatus.COMPLETED
     assert run3_res.parsed_count == 1
     assert runs_repo_b.list_items(run1_res.run_id)[0].attempts == 2
+
+
+def test_execute_run_aborts_siblings_and_marks_failed_on_progress_and_db_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    t0 = datetime(2026, 12, 16, 18, 0, tzinfo=timezone.utc)
+
+    # Case A: on_progress callback fails in one worker while sibling worker is blocked in scrape_seller
+    async def _run_case_a() -> None:
+        sibling_started = asyncio.Event()
+        sibling_cancelled = False
+
+        class _SlowSecondScraper:
+            async def scrape_seller(
+                self,
+                seller_id: int,
+                *,
+                proxy: str | None = None,
+                max_reviews: int | None = None,
+                raise_not_found: bool = True,
+            ) -> ScrapedSeller | None:
+                nonlocal sibling_cancelled
+                if seller_id == 101:
+                    await sibling_started.wait()
+                    return _make_scraped(seller_id, collected_at=t0, price_minor=10000)
+                sibling_started.set()
+                try:
+                    await asyncio.sleep(30.0)
+                except asyncio.CancelledError:
+                    sibling_cancelled = True
+                    raise
+                return _make_scraped(seller_id, collected_at=t0, price_minor=10000)
+
+        service_a, settings_a, db_a, runs_a, _, _, _ = _build_service(
+            tmp_path / "case_a_progress_err",
+            scraper=_SlowSecondScraper(),
+            now_fn=lambda: t0,
+        )
+        settings_a.proxies_file.parent.mkdir(parents=True, exist_ok=True)
+        settings_a.proxies_file.write_text("10.0.0.1:8080\n10.0.0.2:8080\n", encoding="utf-8")
+        db_a.init_schema()
+        run_a = runs_a.create_run(source="manual", target_count=2, started_at_utc=t0)
+        runs_a.enqueue_sellers(run_a.run_id, [(101, 1), (102, 1)], updated_at_utc=t0)
+
+        def _failing_progress(_event: object) -> None:
+            raise RuntimeError("ui callback boom")
+
+        with pytest.raises(RuntimeError, match="ui callback boom"):
+            await service_a.execute_run(run_a.run_id, max_concurrency=2, on_progress=_failing_progress)
+
+        assert sibling_cancelled is True
+        finished_a = runs_a.get_run(run_a.run_id)
+        assert finished_a is not None
+        assert finished_a.status is ScrapeRunStatus.FAILED
+        statuses_a = {it.seller_id: it.status for it in runs_a.list_items(run_a.run_id)}
+        assert statuses_a[102] is RunItemStatus.PENDING
+
+    asyncio.run(_run_case_a())
+
+    # Case B: claim_pending_items raises sqlite3.OperationalError in second worker while sibling is in flight
+    async def _run_case_b() -> None:
+        sibling_entered = asyncio.Event()
+        sibling_cancelled = False
+
+        class _BlockingSiblingScraper:
+            async def scrape_seller(
+                self,
+                seller_id: int,
+                *,
+                proxy: str | None = None,
+                max_reviews: int | None = None,
+                raise_not_found: bool = True,
+            ) -> ScrapedSeller | None:
+                nonlocal sibling_cancelled
+                sibling_entered.set()
+                try:
+                    await asyncio.sleep(30.0)
+                except asyncio.CancelledError:
+                    sibling_cancelled = True
+                    raise
+                return _make_scraped(seller_id, collected_at=t0, price_minor=10000)
+
+        service_b, settings_b, db_b, runs_b, _, _, _ = _build_service(
+            tmp_path / "case_b_db_err",
+            scraper=_BlockingSiblingScraper(),
+            now_fn=lambda: t0,
+        )
+        settings_b.proxies_file.parent.mkdir(parents=True, exist_ok=True)
+        settings_b.proxies_file.write_text("10.0.0.1:8080\n10.0.0.2:8080\n", encoding="utf-8")
+        db_b.init_schema()
+        run_b = runs_b.create_run(source="manual", target_count=2, started_at_utc=t0)
+        runs_b.enqueue_sellers(run_b.run_id, [(201, 1), (202, 1)], updated_at_utc=t0)
+
+        orig_claim = runs_b.claim_pending_items
+        claim_calls = 0
+
+        def _flaky_claim(run_id: int, *, limit: int = 1, updated_at_utc: datetime | None = None) -> list[object]:
+            nonlocal claim_calls
+            claim_calls += 1
+            if claim_calls == 1:
+                return list(orig_claim(run_id, limit=limit, updated_at_utc=updated_at_utc))
+            import time
+
+            deadline = time.monotonic() + 2.0
+            while not sibling_entered.is_set() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(runs_b, "claim_pending_items", _flaky_claim)
+
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            await service_b.execute_run(run_b.run_id, max_concurrency=2)
+
+        assert sibling_entered.is_set()
+        assert sibling_cancelled is True
+        finished_b = runs_b.get_run(run_b.run_id)
+        assert finished_b is not None
+        assert finished_b.status is ScrapeRunStatus.FAILED
+        statuses_b = {it.seller_id: it.status for it in runs_b.list_items(run_b.run_id)}
+        assert statuses_b == {201: RunItemStatus.PENDING, 202: RunItemStatus.PENDING}
+
+    asyncio.run(_run_case_b())
