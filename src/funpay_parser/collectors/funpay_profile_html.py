@@ -12,6 +12,7 @@ from funpayparsers.exceptions import ParsingError
 from funpayparsers.parsers import ProfilePageParser
 
 from funpay_parser.domain.models import ParsedLot, ParsedProfileHtml
+from funpay_parser.domain.money import decimal_to_minor
 from funpay_parser.domain.time_utils import ensure_utc
 
 _DATA_S_PATTERNS = (
@@ -137,7 +138,7 @@ def parse_profile_html(html_content: str, *, observed_at_utc: datetime) -> Parse
                         try:
                             dec = Decimal(str(price_val))
                             if dec.is_finite() and dec >= 0:
-                                price_minor = int((dec * Decimal("100")).to_integral_value())
+                                price_minor = decimal_to_minor(dec)
                         except (InvalidOperation, ValueError):
                             price_minor = None
 

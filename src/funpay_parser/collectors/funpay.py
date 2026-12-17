@@ -31,6 +31,7 @@ from funpay_parser.domain.models import (
     SnapshotStatus,
 )
 from funpay_parser.domain.money import (
+    decimal_to_minor,
     extract_price_and_currency,
     normalize_currency,
     to_price_minor,
@@ -143,7 +144,7 @@ def _extract_review_price_minor(order_total: object) -> tuple[int, str | None, b
             if not raw_source.strip().startswith("0"):
                 return 0, None, False
         try:
-            minor = int((Decimal(str(price)) * Decimal("100")).to_integral_value())
+            minor = decimal_to_minor(Decimal(str(price)))
         except (InvalidOperation, ValueError):
             return 0, None, False
         return minor, currency, minor >= 0
@@ -206,7 +207,7 @@ def extract_profile_lots(soup: BeautifulSoup, seller_id: int) -> tuple[ParsedLot
                 try:
                     price_minor = to_price_minor(price_text, expected_currency="RUB")
                 except ValueError:
-                    price_minor = int((Decimal(str(price)) * Decimal("100")).to_integral_value())
+                    price_minor = decimal_to_minor(Decimal(str(price)))
 
                 seen_lot_ids.add(lot_id)
 

@@ -31,6 +31,7 @@ from funpay_parser.domain.models import (
     SnapshotStatus,
 )
 from funpay_parser.domain.money import (
+    decimal_to_minor,
     extract_price_and_currency,
     minor_to_major,
     normalize_currency,
@@ -67,6 +68,7 @@ __all__ = [
     "ScrapedSeller",
     "SellerCard",
     "SnapshotStatus",
+    "decimal_to_minor",
     "ensure_utc",
     "extract_price_and_currency",
     "get_review_interval",

@@ -31,7 +31,11 @@ def _atomic_write_text(output_path: str | Path, content: str) -> Path:
 
 
 class ExportService:
-    """Explicit opt-in exporter serializing SQLite analytics snapshots to JSON or CSV."""
+    """Explicit opt-in exporter serializing SQLite analytics snapshots to JSON or CSV.
+
+    Monetary `*_minor` fields always represent fixed-point hundredths (`scale=2`, `1/100`
+    of the major currency unit) consistently across all currencies.
+    """
 
     def __init__(self, *, analytics: AnalyticsQueries) -> None:
         self._analytics = analytics
@@ -43,7 +47,7 @@ class ExportService:
         run_id: int | None = None,
         currency: str = "RUB",
     ) -> Path:
-        """Export run-scoped or global market analytics to JSON."""
+        """Export run-scoped or global market analytics to JSON (`*_minor` is fixed-point scale=2)."""
         if run_id is not None and not self._analytics.run_exists(run_id):
             raise LookupError(f"Запуск скрапинга #{run_id} не найден в базе данных")
         analytics = self._analytics.get_market_analytics(run_id=run_id, currency=currency)
@@ -94,7 +98,7 @@ class ExportService:
         run_id: int | None = None,
         currency: str = "RUB",
     ) -> Path:
-        """Export category breakdown of market analytics to UTF-8 CSV."""
+        """Export category breakdown of market analytics to UTF-8 CSV (`total_minor` is fixed-point scale=2)."""
         if run_id is not None and not self._analytics.run_exists(run_id):
             raise LookupError(f"Запуск скрапинга #{run_id} не найден в базе данных")
         analytics = self._analytics.get_market_analytics(run_id=run_id, currency=currency)
@@ -113,7 +117,7 @@ class ExportService:
         return _atomic_write_text(output_path, buf.getvalue())
 
     def export_seller_json(self, seller_id: int, output_path: str | Path) -> Path:
-        """Export a single seller analytical card from SQLite to JSON."""
+        """Export a single seller analytical card from SQLite to JSON (`*_minor` is fixed-point scale=2)."""
         card = self._analytics.get_seller_card(seller_id)
         if card is None:
             raise LookupError(f"Продавец ID {seller_id} не найден в базе данных")

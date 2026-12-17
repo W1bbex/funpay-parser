@@ -1,9 +1,14 @@
-"""Strict currency and price parsing utilities using integer minor units (kopecks/cents)."""
+"""Strict currency and price parsing utilities using fixed-point hundredths (`scale=2`).
+
+All persisted and exported `*_minor` integers represent `1/100` of the major
+currency unit (regardless of ISO-4217 decimal exponent, e.g. `100 JPY` -> `10000`)
+for uniform cross-table SQLite arithmetic.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import math
 import re
 
@@ -112,8 +117,15 @@ def _parse_price_token_and_currency(val: str) -> tuple[str, str | None]:
     return _normalize_numeric_token(match.group("num")), (cur_pre or cur_post)
 
 
+def decimal_to_minor(value: Decimal) -> int:
+    """Convert a finite non-negative Decimal to fixed-point hundredths (`scale=2`, ROUND_HALF_UP)."""
+    if not value.is_finite() or value < 0:
+        raise ValueError(f"Некорректное числовое значение цены: {value}")
+    return int((value * Decimal("100")).to_integral_value(rounding=ROUND_HALF_UP))
+
+
 def to_price_minor(price_val: object, expected_currency: str | None = None) -> int:
-    """Convert a price value (number or formatted currency string) into integer minor units."""
+    """Convert a price value (number or formatted currency string) into fixed-point minor units (`scale=2`)."""
     if price_val is None:
         raise ValueError("Цена не может быть None")
     if isinstance(price_val, bool):
@@ -125,7 +137,7 @@ def to_price_minor(price_val: object, expected_currency: str | None = None) -> i
             raise ValueError(f"Невозможно преобразовать цену {price_val} в Decimal: {exc}") from exc
         if not val.is_finite() or val < 0:
             raise ValueError(f"Некорректное числовое значение цены: {price_val}")
-        return int((val * Decimal("100")).to_integral_value())
+        return decimal_to_minor(val)
 
     cleaned, detected_currency = _parse_price_token_and_currency(str(price_val))
     if not cleaned:
@@ -143,9 +155,7 @@ def to_price_minor(price_val: object, expected_currency: str | None = None) -> i
 
     try:
         val = Decimal(cleaned)
-        if not val.is_finite() or val < 0:
-            raise ValueError(f"Некорректная цена: {price_val}")
-        return int((val * Decimal("100")).to_integral_value())
+        return decimal_to_minor(val)
     except (InvalidOperation, TypeError, ValueError) as exc:
         raise ValueError(f"Невозможно преобразовать цену {price_val} в Decimal: {exc}") from exc
 
@@ -180,7 +190,7 @@ def parse_price(val: object) -> float:
 
 
 def minor_to_major(minor: int) -> float:
-    """Convert integer minor units (kopecks/cents) to major float currency units."""
+    """Convert fixed-point hundredth minor units (`scale=2`) to major currency units."""
     return minor / 100.0
 
 
@@ -190,6 +200,7 @@ def sum_minor(amounts: Iterable[int]) -> int:
 
 
 __all__ = [
+    "decimal_to_minor",
     "extract_price_and_currency",
     "minor_to_major",
     "normalize_currency",
