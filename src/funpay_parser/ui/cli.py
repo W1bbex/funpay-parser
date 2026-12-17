@@ -12,9 +12,9 @@ from typing import TypeVar
 from rich.console import Console
 from rich.markup import escape
 
-from funpay_parser.collectors.proxies import extract_seller_id, load_proxies_file
 from funpay_parser.config import Settings
-from funpay_parser.domain.models import ProxyScope, ScrapeRunStatus
+from funpay_parser.domain.models import ScrapeRunStatus
+from funpay_parser.domain.parsing import extract_seller_id
 from funpay_parser.logging import configure_logging
 from funpay_parser.services.container import AppServices
 from funpay_parser.ui.tui.console import configure_windows_console, console
@@ -227,7 +227,7 @@ def _handle_market(args: argparse.Namespace, services: AppServices, out: Console
 
     run_id: int | None = args.run_id
     if args.latest_run:
-        latest = services.runs_repo.get_latest_run()
+        latest = services.scrape_service.get_latest_run()
         if latest is None:
             out.print("[yellow]В базе данных ещё нет запусков скрапинга.[/yellow]")
             return 1
@@ -290,20 +290,17 @@ def _handle_export(args: argparse.Namespace, services: AppServices, out: Console
 
 
 def _handle_proxies(args: argparse.Namespace, services: AppServices, out: Console) -> int:
-    if not math.isfinite(float(args.timeout_s)) or float(args.timeout_s) <= 0:
+    timeout_s = float(args.timeout_s)
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
         out.print("[red]--timeout-s должен быть конечным числом > 0.[/red]")
         return 1
-    services.db.init_schema()
+
     if args.reset_bans:
-        cleared = services.proxies_repo.clear_scope(ProxyScope.FUNPAY)
-        cleared += services.proxies_repo.clear_scope(ProxyScope.RMTHUB)
+        cleared = services.proxy_service.reset_all_bans()
         out.print(f"[green]Очищено записей в proxy_health: {cleared}[/green]")
 
-    proxies = load_proxies_file(services.settings.proxies_file)
     if args.calibrate:
-        results = _run_async(
-            services.scrape_service.calibrate_proxies(proxies=proxies, timeout_s=float(args.timeout_s))
-        )
+        results = _run_async(services.proxy_service.calibrate_proxies(timeout_s=timeout_s))
         if results:
             render_proxy_results(results, target_console=out)
         else:
@@ -311,12 +308,11 @@ def _handle_proxies(args: argparse.Namespace, services: AppServices, out: Consol
         return 0
 
     if not args.reset_bans:
-        healthy = services.proxies_repo.list_healthy(ProxyScope.FUNPAY, allowed_proxies=proxies)
-        banned = services.proxies_repo.list_banned(ProxyScope.FUNPAY)
+        summary = services.proxy_service.get_status_summary()
         out.print(
-            f"Файл прокси: {escape(str(services.settings.proxies_file))} · "
-            f"всего {len(proxies)}, рабочих в SQLite {sum(1 for h in healthy if h.fail_count == 0)}, "
-            f"забанено {len(banned)}"
+            f"Файл прокси: {escape(summary.proxies_file)} · "
+            f"всего {len(summary.configured_proxies)}, рабочих в SQLite {summary.healthy_count}, "
+            f"забанено {summary.banned_count}"
         )
     return 0
 
@@ -344,9 +340,9 @@ def run_cli(
 
     try:
         if command == "init-db":
-            applied = active_services.db.init_schema()
+            applied = active_services.init_database()
             out.print(
-                f"[green]База данных инициализирована:[/green] {escape(str(active_services.db.db_path))} "
+                f"[green]База данных инициализирована:[/green] {escape(str(active_services.settings.db_path))} "
                 f"(применено миграций: {len(applied)})"
             )
             return 0

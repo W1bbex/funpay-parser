@@ -15,9 +15,8 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 
-from funpay_parser.collectors.funpay import ScraperNotFoundError
-from funpay_parser.collectors.proxies import extract_seller_id, load_proxies_file
-from funpay_parser.domain.models import ProxyScope
+from funpay_parser.domain.errors import SellerNotFoundError
+from funpay_parser.domain.parsing import extract_seller_id
 from funpay_parser.logging import sanitize_proxy_secrets
 from funpay_parser.services.container import AppServices
 from funpay_parser.services.scrape_service import ScrapeProgressEvent
@@ -113,7 +112,7 @@ async def run_market_analytics_view(
 ) -> None:
     """Interactive market analytics screen with latest-run / global switch and export."""
     out = console if target_console is None else target_console
-    latest_run = await asyncio.to_thread(services.runs_repo.get_latest_run)
+    latest_run = await asyncio.to_thread(services.scrape_service.get_latest_run)
     use_latest = latest_run is not None
 
     while True:
@@ -276,7 +275,7 @@ async def run_single_seller_view(
             max_reviews=max_reviews,
             allow_direct_fallback=True,
         )
-    except ScraperNotFoundError:
+    except SellerNotFoundError:
         out.print(f"[yellow]Продавец #{seller_id} не найден на FunPay (404).[/yellow]")
         await async_input("\nНажмите Enter для возврата в меню...", stream=stream)
         return
@@ -308,31 +307,14 @@ async def run_proxy_manager_view(
 ) -> None:
     """Interactive proxy manager backed by user proxies.txt + SQLite proxy_health."""
     out = console if target_console is None else target_console
-    proxy_file = services.settings.proxies_file
-
-    def _ensure_proxy_file() -> list[str]:
-        if not proxy_file.exists():
-            proxy_file.parent.mkdir(parents=True, exist_ok=True)
-            proxy_file.write_text(
-                "# Формат: ip:port:user:pass ИЛИ ip:port ИЛИ socks5://user:pass@ip:port\n",
-                encoding="utf-8",
-            )
-        return load_proxies_file(proxy_file)
-
-    proxies = await asyncio.to_thread(_ensure_proxy_file)
-    await asyncio.to_thread(services.db.init_schema)
-    healthy = await asyncio.to_thread(
-        services.proxies_repo.list_healthy,
-        ProxyScope.FUNPAY,
-        allowed_proxies=proxies,
-    )
-    banned = await asyncio.to_thread(services.proxies_repo.list_banned, ProxyScope.FUNPAY)
+    summary = await asyncio.to_thread(services.proxy_service.get_status_summary, ensure_file=True)
+    proxy_file = Path(summary.proxies_file)
 
     out.print(
         Panel(
-            f"[{FP_BLUE}]Файл прокси:[/{FP_BLUE}] [bold {FP_WHITE}]{escape(str(proxy_file))}[/bold {FP_WHITE}]\n"
-            f"[{FP_BLUE}]Загружено:[/{FP_BLUE}] [bold {FP_WHITE}]{len(proxies)}[/bold {FP_WHITE}] · "
-            f"Рабочих в SQLite: {sum(1 for r in healthy if r.fail_count == 0)} · Забанено: {len(banned)}",
+            f"[{FP_BLUE}]Файл прокси:[/{FP_BLUE}] [bold {FP_WHITE}]{escape(summary.proxies_file)}[/bold {FP_WHITE}]\n"
+            f"[{FP_BLUE}]Загружено:[/{FP_BLUE}] [bold {FP_WHITE}]{len(summary.configured_proxies)}[/bold {FP_WHITE}] · "
+            f"Рабочих в SQLite: {summary.healthy_count} · Забанено: {summary.banned_count}",
             title=f"[bold {FP_WHITE}]Управление прокси-серверами[/bold {FP_WHITE}]",
             border_style=FP_BLUE,
         )
@@ -355,12 +337,11 @@ async def run_proxy_manager_view(
         if sys.platform == "win32":
             await asyncio.to_thread(_open_proxy_file_windows, proxy_file)
         else:
-            out.print(f"Откройте файл: {escape(str(proxy_file))}")
+            out.print(f"Откройте файл: {escape(summary.proxies_file)}")
         await async_input("\nНажмите Enter после сохранения...", stream=stream)
         return
     if choice == "3":
-        cleared = await asyncio.to_thread(services.proxies_repo.clear_scope, ProxyScope.FUNPAY)
-        cleared += await asyncio.to_thread(services.proxies_repo.clear_scope, ProxyScope.RMTHUB)
+        cleared = await asyncio.to_thread(services.proxy_service.reset_all_bans)
         out.print(f"[green]Очищено записей прокси в SQLite: {cleared}[/green]")
         await async_input("\nНажмите Enter для возврата в меню...", stream=stream)
         return
@@ -372,7 +353,7 @@ async def run_proxy_manager_view(
         console=out,
     ) as progress:
         progress.add_task("ping", total=None)
-        results = await services.scrape_service.calibrate_proxies(proxies=proxies)
+        results = await services.proxy_service.calibrate_proxies(proxies=summary.configured_proxies)
 
     if results:
         render_proxy_results(results, target_console=out)

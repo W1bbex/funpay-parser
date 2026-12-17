@@ -203,6 +203,7 @@ def test_tui_no_reviews_snapshot_status_and_strict_reprompt_and_fresh_limited_ca
     from funpay_parser.domain.models import CategoryData, ParsedReview, ScrapedSeller
     from funpay_parser.services.export_service import ExportService
     from funpay_parser.services.import_service import ImportService
+    from funpay_parser.services.proxy_service import ProxyService
     from funpay_parser.services.scrape_service import ScrapeService
     from funpay_parser.storage.db import Database
     from funpay_parser.storage.raw_lake import RawLake
@@ -291,6 +292,12 @@ def test_tui_no_reviews_snapshot_status_and_strict_reprompt_and_fresh_limited_ca
             categories=(CategoryData(name="Steam", reviews=(ParsedReview("Steam", 10000, 5, "old", "old"),)),),
         )
     )
+    proxy_service = ProxyService(
+        settings=settings,
+        db=db,
+        proxies_repo=proxies_repo,
+        proxy_ranker=_NoopRanker(),  # type: ignore[arg-type]
+    )
     services = AppServices(
         settings=settings,
         db=db,
@@ -309,9 +316,11 @@ def test_tui_no_reviews_snapshot_status_and_strict_reprompt_and_fresh_limited_ca
             scraper=_FreshLimitedScraper(),  # type: ignore[arg-type]
             queue_source=_NoopQueue(),
             proxy_ranker=_NoopRanker(),  # type: ignore[arg-type]
+            proxy_service=proxy_service,
         ),
         import_service=ImportService(db=db, sellers_repo=sellers_repo, orders_repo=orders_repo),
         export_service=ExportService(analytics=analytics),
+        proxy_service=proxy_service,
     )
 
     buf.truncate(0)
@@ -357,3 +366,103 @@ def test_tui_renderers_and_flows_modules_are_decoupled_and_reexported() -> None:
             imported_modules.add(node.module)
     assert "funpay_parser.services.container" not in imported_modules
     assert "funpay_parser.ui.tui.flows" not in imported_modules
+
+
+def test_tui_proxy_manager_and_single_seller_not_found(tmp_path: Path) -> None:
+    from funpay_parser.collectors.funpay import ScraperNotFoundError
+    from funpay_parser.collectors.protocols import RmtHubFetchResult
+    from funpay_parser.domain.models import ProxyScope
+    from funpay_parser.services.export_service import ExportService
+    from funpay_parser.services.import_service import ImportService
+    from funpay_parser.services.proxy_service import ProxyService
+    from funpay_parser.services.scrape_service import ScrapeService
+    from funpay_parser.storage.db import Database
+    from funpay_parser.storage.raw_lake import RawLake
+    from funpay_parser.storage.repositories import (
+        AnalyticsQueries,
+        OrdersRepository,
+        ProxyHealthRepository,
+        RunsRepository,
+        SellersRepository,
+    )
+
+    class _MissingScraper:
+        async def scrape_seller(self, seller_id: int, **kwargs: object) -> None:
+            raise ScraperNotFoundError()
+
+    class _NoopQueue:
+        async def fetch_top_sellers(self, **kwargs: object) -> RmtHubFetchResult:
+            return RmtHubFetchResult((), {}, ())
+
+    class _NoopRanker:
+        async def rank_proxies(self, proxies: list[str], **kwargs: object) -> list[ProxyPingResult]:
+            return []
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        db_path=tmp_path / "data" / "funpay_parser.sqlite3",
+        raw_dir=tmp_path / "data" / "raw",
+        logs_dir=tmp_path / "data" / "logs",
+        proxies_file=tmp_path / "proxies.txt",
+    )
+    db = Database(settings)
+    db.init_schema()
+    lake = RawLake(settings.raw_dir)
+    proxies_repo = ProxyHealthRepository(db)
+    runs_repo = RunsRepository(db)
+    sellers_repo = SellersRepository(db, lake)
+    orders_repo = OrdersRepository(db, lake)
+    analytics = AnalyticsQueries(db)
+    proxy_service = ProxyService(
+        settings=settings,
+        db=db,
+        proxies_repo=proxies_repo,
+        proxy_ranker=_NoopRanker(),  # type: ignore[arg-type]
+    )
+    services = AppServices(
+        settings=settings,
+        db=db,
+        raw_lake=lake,
+        runs_repo=runs_repo,
+        sellers_repo=sellers_repo,
+        orders_repo=orders_repo,
+        proxies_repo=proxies_repo,
+        analytics=analytics,
+        scrape_service=ScrapeService(
+            settings=settings,
+            db=db,
+            runs_repo=runs_repo,
+            sellers_repo=sellers_repo,
+            proxies_repo=proxies_repo,
+            scraper=_MissingScraper(),  # type: ignore[arg-type]
+            queue_source=_NoopQueue(),
+            proxy_ranker=_NoopRanker(),  # type: ignore[arg-type]
+            proxy_service=proxy_service,
+        ),
+        import_service=ImportService(db=db, sellers_repo=sellers_repo, orders_repo=orders_repo),
+        export_service=ExportService(analytics=analytics),
+        proxy_service=proxy_service,
+    )
+
+    buf = StringIO()
+    con = Console(file=buf, force_terminal=False, width=140)
+    proxies_repo.upsert_result(
+        proxy_url="http://10.0.0.1:8080",
+        scope=ProxyScope.FUNPAY,
+        latency_ms=None,
+        succeeded=False,
+        banned=True,
+        checked_at_utc=datetime(2026, 12, 18, 4, 0, tzinfo=timezone.utc),
+    )
+
+    # Create proxies.txt and choose "3" (reset bans) + Return
+    asyncio.run(tui_views.run_proxy_manager_view(services, target_console=con, stream=StringIO("3\n\n")))
+    assert settings.proxies_file.is_file()
+    assert "Очищено записей прокси" in buf.getvalue()
+    assert proxies_repo.list_banned(ProxyScope.FUNPAY) == set()
+
+    # Single seller 404 via SellerNotFoundError
+    buf.truncate(0)
+    buf.seek(0)
+    asyncio.run(tui_views.run_single_seller_view(services, target_console=con, stream=StringIO("404\nвсе\n\n")))
+    assert "не найден на FunPay (404)" in buf.getvalue()

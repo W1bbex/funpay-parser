@@ -21,6 +21,7 @@ from funpay_parser.domain.models import (
 from funpay_parser.services.container import AppServices
 from funpay_parser.services.export_service import ExportService
 from funpay_parser.services.import_service import ImportService
+from funpay_parser.services.proxy_service import ProxyService
 from funpay_parser.services.scrape_service import ScrapeService
 from funpay_parser.storage.db import Database
 from funpay_parser.storage.raw_lake import RawLake
@@ -85,6 +86,13 @@ def _make_services(tmp_path: Path, *, scraper: object = None, ranker: object = N
         ) -> list[ProxyPingResult]:
             return []
 
+    ranker_impl = ranker or _NoopRanker()
+    proxy_service = ProxyService(
+        settings=settings,
+        db=db,
+        proxies_repo=proxies_repo,
+        proxy_ranker=ranker_impl,  # type: ignore[arg-type]
+    )
     scrape_service = ScrapeService(
         settings=settings,
         db=db,
@@ -93,7 +101,8 @@ def _make_services(tmp_path: Path, *, scraper: object = None, ranker: object = N
         proxies_repo=proxies_repo,
         scraper=scraper or _NoopScraper(),  # type: ignore[arg-type]
         queue_source=_NoopQueue(),
-        proxy_ranker=ranker or _NoopRanker(),  # type: ignore[arg-type]
+        proxy_ranker=ranker_impl,  # type: ignore[arg-type]
+        proxy_service=proxy_service,
     )
     return AppServices(
         settings=settings,
@@ -107,6 +116,7 @@ def _make_services(tmp_path: Path, *, scraper: object = None, ranker: object = N
         scrape_service=scrape_service,
         import_service=ImportService(db=db, sellers_repo=sellers_repo, orders_repo=orders_repo),
         export_service=ExportService(analytics=analytics),
+        proxy_service=proxy_service,
     )
 
 

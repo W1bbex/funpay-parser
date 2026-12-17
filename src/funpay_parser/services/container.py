@@ -10,6 +10,7 @@ from funpay_parser.collectors.rmthub import RmtHubCollector
 from funpay_parser.config import Settings
 from funpay_parser.services.export_service import ExportService
 from funpay_parser.services.import_service import ImportService
+from funpay_parser.services.proxy_service import ProxyService
 from funpay_parser.services.scrape_service import ScrapeService
 from funpay_parser.storage.db import Database
 from funpay_parser.storage.raw_lake import RawLake
@@ -37,6 +38,11 @@ class AppServices:
     scrape_service: ScrapeService
     import_service: ImportService
     export_service: ExportService
+    proxy_service: ProxyService
+
+    def init_database(self) -> list[int]:
+        """Initialize SQLite schema and apply pending migrations."""
+        return self.db.init_schema()
 
     @classmethod
     def from_settings(cls, settings: Settings) -> AppServices:
@@ -53,6 +59,12 @@ class AppServices:
         queue_source = RmtHubCollector()
         proxy_ranker = CurlProxyRanker()
 
+        proxy_service = ProxyService(
+            settings=settings,
+            db=db,
+            proxies_repo=proxies_repo,
+            proxy_ranker=proxy_ranker,
+        )
         scrape_service = ScrapeService(
             settings=settings,
             db=db,
@@ -62,6 +74,7 @@ class AppServices:
             scraper=scraper,
             queue_source=queue_source,
             proxy_ranker=proxy_ranker,
+            proxy_service=proxy_service,
         )
         import_service = ImportService(
             db=db,
@@ -82,6 +95,7 @@ class AppServices:
             scrape_service=scrape_service,
             import_service=import_service,
             export_service=export_service,
+            proxy_service=proxy_service,
         )
 
 
