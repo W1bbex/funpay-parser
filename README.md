@@ -1,19 +1,21 @@
-# FunPay Parser — асинхронный парсер и SQLite-first движок аналитики FunPay
+<div align="center">
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Python-3.10%2B-blue?style=for-the-badge&logo=python" alt="Python Version" />
-  <img src="https://img.shields.io/badge/Engine-curl--cffi_TLS_Impersonate-orange?style=for-the-badge" alt="curl-cffi" />
-  <img src="https://img.shields.io/badge/Storage-SQLite_WAL_%2B_Raw_Gzip_Lake-blueviolet?style=for-the-badge" alt="Storage" />
-  <img src="https://img.shields.io/badge/Typing-mypy_strict_%2B_ruff-brightgreen?style=for-the-badge" alt="Typing" />
-  <img src="https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/W1bbex/459f378489d53b17ac5961f94e7a5184/raw/funpay-parser.json&style=for-the-badge&logo=pytest" alt="Pytest" />
-  <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License" />
-</p>
+# FunPay Parser
 
-**FunPay Parser** (`funpay_parser`) — асинхронный парсер профилей, лотов, отзывов и заказов **FunPay** с единым **SQLite WAL** хранилищем, строгой слоистой архитектурой и без промежуточных JSON/TXT файлов состояния.
+**Асинхронный парсер профилей, лотов, отзывов и заказов FunPay с SQLite WAL хранилищем.**
+
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![Tests](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/W1bbex/459f378489d53b17ac5961f94e7a5184/raw/funpay-parser.json&style=for-the-badge&logo=pytest)](https://github.com/W1bbex/funpay-parser/actions/workflows/tests.yml)
+[![Typing](https://img.shields.io/badge/Typing-mypy_strict_%2B_ruff-22C55E?style=for-the-badge)](https://github.com/W1bbex/funpay-parser/actions/workflows/tests.yml)
+[![License](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](./LICENSE)
+
+</div>
+
+`funpay_parser` собирает профили продавцов, лоты, отзывы и собственные заказы FunPay напрямую в единую базу SQLite WAL без промежуточных JSON/TXT файлов состояния.
 
 ---
 
-## 🛠 Технологический стек
+## Технологический стек
 
 | Слой | Технологии и контракты |
 | :--- | :--- |
@@ -26,7 +28,7 @@
 
 ---
 
-## 🏗️ Архитектура
+## Архитектура
 
 ```mermaid
 flowchart TD
@@ -49,7 +51,7 @@ flowchart TD
 
 ---
 
-## 🧠 Reverse Lot Matching Engine
+## Сопоставление отзывов с лотами (Reverse Lot Matching)
 
 В публичных отзывах FunPay нет прямой ссылки на купленный лот — отображается округлённая сумма сделки и категория. Модуль `domain/lot_filter.py` сопоставляет категории и фильтрует лоты-кандидаты:
 
@@ -66,7 +68,7 @@ flowchart TD
 
 ---
 
-## 📦 Быстрый старт
+## Быстрый старт
 
 ### Вариант 1: Запуск в один клик (Windows)
 
@@ -131,28 +133,27 @@ funpay-parser proxies --calibrate
 
 ---
 
-## 🧪 Тестирование и проверки качества
+## Разработка и проверка
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests -q
 .\.venv\Scripts\python.exe -m ruff check .
-.\.venv\Scripts\python.exe -m ruff check --select B,ASYNC src tests main.py
 .\.venv\Scripts\python.exe -m mypy --strict src/funpay_parser
+.\.venv\Scripts\python.exe -m pytest --cov=funpay_parser --cov-fail-under=82
 ```
 
 ---
 
-## 🤝 Благодарности
+## Благодарности
 
 * **[funpayhub/funpayparsers](https://github.com/funpayhub/funpayparsers)** — парсинг HTML-страниц и отзывов FunPay на базе `Selectolax`.
 * **[RMTHub](https://rmthub.com)** — открытый рейтинг топ-продавцов.
 
-## 👤 Автор
+## Автор
 
 * Разработчик: **W1bbex** ([@w1bbex](https://t.me/w1bbex))
 * Сайт: [https://w1bbex.ru](https://w1bbex.ru)
 * GitHub: [@W1bbex](https://github.com/W1bbex)
 
-## 📄 Лицензия
+## Лицензия
 
 Проект распространяется под открытой лицензией [MIT License](LICENSE).
