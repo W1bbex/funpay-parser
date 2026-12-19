@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
@@ -157,11 +157,12 @@ class RunExecutor:
     def acquire_run_lock(self, run_id: int) -> Iterator[None]:
         """Acquire exclusive interprocess lock for a scrape run ID."""
         lock_path = self._settings.data_dir / ".locks" / f"run_{run_id}.lock"
-        try:
-            with interprocess_file_lock(lock_path, timeout=0.0):
-                yield
-        except TimeoutError as exc:
-            raise RuntimeError(f"Запуск #{run_id} уже выполняется другим исполнителем") from exc
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(interprocess_file_lock(lock_path, timeout=0.0))
+            except TimeoutError as exc:
+                raise RuntimeError(f"Запуск #{run_id} уже выполняется другим исполнителем") from exc
+            yield
 
     async def _resolve_worker_proxies(
         self,
@@ -375,7 +376,7 @@ class RunExecutor:
         if workers:
             await asyncio.gather(*workers, return_exceptions=True)
         # Drain any single in-flight DB thread call inside db_op_lock before resetting status.
-        try:
+        def restore_run() -> None:
             with ctx.db_op_lock:
                 now_ts = ensure_utc(self._now())
                 self._runs_repo.requeue_in_progress(ctx.run_id, updated_at_utc=now_ts)
@@ -384,6 +385,9 @@ class RunExecutor:
                     status=status,
                     finished_at_utc=now_ts,
                 )
+
+        try:
+            await asyncio.to_thread(restore_run)
         except Exception as cleanup_exc:
             logger.error(f"Не удалось завершить аварийную очистку запуска #{ctx.run_id}: {cleanup_exc}")
         logger.warning(log_message)
@@ -393,19 +397,12 @@ class RunExecutor:
         run_id: int,
         *,
         status: ScrapeRunStatus,
-        in_thread: bool,
     ) -> None:
         try:
             finished_at = ensure_utc(self._now())
-            if in_thread:
-                await asyncio.to_thread(
-                    self._runs_repo.finish_run,
-                    run_id,
-                    status=status,
-                    finished_at_utc=finished_at,
-                )
-            else:
-                self._runs_repo.finish_run(run_id, status=status, finished_at_utc=finished_at)
+            await asyncio.to_thread(
+                self._runs_repo.finish_run, run_id, status=status, finished_at_utc=finished_at
+            )
         except Exception as cleanup_exc:
             logger.error(f"Не удалось завершить аварийную очистку запуска #{run_id}: {cleanup_exc}")
 
@@ -514,7 +511,7 @@ class RunExecutor:
                 )
             else:
                 await self._finish_run_after_early_abort(
-                    run_id, status=ScrapeRunStatus.INTERRUPTED, in_thread=False
+                    run_id, status=ScrapeRunStatus.INTERRUPTED
                 )
             raise
         except Exception as exc:
@@ -527,7 +524,7 @@ class RunExecutor:
                 )
             else:
                 await self._finish_run_after_early_abort(
-                    run_id, status=ScrapeRunStatus.FAILED, in_thread=True
+                    run_id, status=ScrapeRunStatus.FAILED
                 )
             raise
 

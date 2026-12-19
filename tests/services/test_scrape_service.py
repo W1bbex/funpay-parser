@@ -345,7 +345,6 @@ def test_execute_run_cancellation_waits_for_inflight_db_thread_op(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import threading
-    import time
 
     t0 = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
     service, _, db, runs_repo, _, _, _ = _build_service(
@@ -359,12 +358,14 @@ def test_execute_run_cancellation_waits_for_inflight_db_thread_op(
 
     orig_claim = runs_repo.claim_pending_items
     allow_claim_finish = threading.Event()
+    claim_finished = threading.Event()
     loop_holder: list[asyncio.AbstractEventLoop] = []
     claim_started_async: list[asyncio.Event] = []
 
     def _slow_claim(rid: int, *, limit: int = 100, updated_at_utc: datetime | None = None) -> list[object]:
         loop_holder[0].call_soon_threadsafe(claim_started_async[0].set)
         allow_claim_finish.wait(timeout=2.0)
+        claim_finished.set()
         return list(orig_claim(rid, limit=limit, updated_at_utc=updated_at_utc))
 
     monkeypatch.setattr(runs_repo, "claim_pending_items", _slow_claim)
@@ -376,14 +377,12 @@ def test_execute_run_cancellation_waits_for_inflight_db_thread_op(
         task = asyncio.create_task(service.execute_run(run.run_id, max_concurrency=1))
         await ev.wait()
         task.cancel()
-
-        def _release_shortly() -> None:
-            time.sleep(0.05)
-            allow_claim_finish.set()
-
-        threading.Thread(target=_release_shortly, daemon=True).start()
+        await asyncio.sleep(0.03)
+        stalled = claim_finished.is_set()
+        allow_claim_finish.set()
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert not stalled
 
     asyncio.run(_cancel_mid_claim())
     final_items = runs_repo.list_items(run.run_id)
@@ -642,3 +641,17 @@ def test_execute_run_aborts_siblings_and_marks_failed_on_progress_and_db_errors(
         assert statuses_b == {201: RunItemStatus.PENDING, 202: RunItemStatus.PENDING}
 
     asyncio.run(_run_case_b())
+
+def test_progress_timeout_is_not_run_contention(tmp_path: Path) -> None:
+    now = datetime.now(timezone.utc)
+    service, _, _, runs, _, _, _ = _build_service(
+        tmp_path, scraper=_FakeScraper(lambda sid, _: _make_scraped(sid, collected_at=now)), now_fn=lambda: now
+    )
+
+    def timeout(_: ScrapeProgressEvent) -> None:
+        raise TimeoutError("progress unavailable")
+
+    with pytest.raises(TimeoutError, match="progress unavailable"):
+        asyncio.run(service.run_sellers_scrape([1], on_progress=timeout))
+    latest = runs.get_latest_run()
+    assert latest is not None and latest.status is ScrapeRunStatus.FAILED
