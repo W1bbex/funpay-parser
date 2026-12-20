@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import email
 import email.policy
 import re
+from dataclasses import dataclass
 
 from bs4 import BeautifulSoup
 
@@ -74,6 +74,33 @@ def _decode_html_bytes(raw_bytes: bytes, declared_charset: str | None = None) ->
         raise ValueError(f"HTML не является корректным UTF-8 и не содержит объявления charset: {exc}") from exc
 
 
+def _extract_mime_html_parts(msg: email.message.Message) -> list[tuple[str | None, bytes, str | None]]:
+    raw_html_parts: list[tuple[str | None, bytes, str | None]] = []
+    for part in msg.walk():
+        if part.get_content_type() != "text/html":
+            continue
+        payload = part.get_payload(decode=True)
+        if not isinstance(payload, (bytes, bytearray)):
+            continue
+        cid_raw = part.get("Content-ID")
+        cid = cid_raw.strip().strip("<>") if isinstance(cid_raw, str) else None
+        raw_html_parts.append((cid, bytes(payload), part.get_content_charset()))
+    return raw_html_parts
+
+
+def _select_mhtml_part(
+    raw_html_parts: list[tuple[str | None, bytes, str | None]],
+    start_cid: str | None,
+) -> tuple[bytes, str | None]:
+    if start_cid is None:
+        _, part_bytes, charset = raw_html_parts[0]
+        return part_bytes, charset
+    for cid, part_bytes, charset in raw_html_parts:
+        if cid == start_cid:
+            return part_bytes, charset
+    raise ValueError(f"В MHTML не найдена объявленная корневая часть start={start_cid!r}")
+
+
 def extract_html_from_capture(raw_bytes: bytes) -> tuple[BeautifulSoup, str]:
     """Extract BeautifulSoup and canonical source extension ('mhtml' or 'html') from raw bytes."""
     msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
@@ -83,15 +110,7 @@ def extract_html_from_capture(raw_bytes: bytes) -> tuple[BeautifulSoup, str]:
     if start_cid == "":
         start_cid = None
 
-    raw_html_parts: list[tuple[str | None, bytes, str | None]] = []
-    for part in msg.walk():
-        if part.get_content_type() == "text/html":
-            payload = part.get_payload(decode=True)
-            if isinstance(payload, (bytes, bytearray)):
-                cid_raw = part.get("Content-ID")
-                cid = cid_raw.strip().strip("<>") if isinstance(cid_raw, str) else None
-                raw_html_parts.append((cid, bytes(payload), part.get_content_charset()))
-
+    raw_html_parts = _extract_mime_html_parts(msg)
     has_mime_envelope = (
         msg.is_multipart()
         or msg.get_content_maintype() == "multipart"
@@ -99,37 +118,22 @@ def extract_html_from_capture(raw_bytes: bytes) -> tuple[BeautifulSoup, str]:
         or (msg.get("MIME-Version") is not None and msg.get("Content-Type") is not None)
     )
 
-    html_part: str | None = None
-    ext = "html"
     if raw_html_parts:
-        selected: tuple[bytes, str | None] | None = None
-        if start_cid is not None:
-            for cid, part_bytes, charset in raw_html_parts:
-                if cid == start_cid:
-                    selected = (part_bytes, charset)
-                    break
-            if selected is None:
-                raise ValueError(f"В MHTML не найдена объявленная корневая часть start={start_cid!r}")
-        else:
-            _, part_bytes, charset = raw_html_parts[0]
-            selected = (part_bytes, charset)
-        html_part = _decode_html_bytes(selected[0], selected[1])
+        part_bytes, charset = _select_mhtml_part(raw_html_parts, start_cid)
+        html_part = _decode_html_bytes(part_bytes, charset)
         if not html_part:
             raise ValueError("В MHTML не найдена HTML часть")
-        ext = "mhtml"
-    elif has_mime_envelope:
+        return BeautifulSoup(html_part, "html.parser"), "mhtml"
+
+    if has_mime_envelope:
         if start_cid is not None:
             raise ValueError(f"В MHTML не найдена объявленная корневая часть start={start_cid!r}")
         raise ValueError("В MHTML не найдена HTML часть")
-    else:
-        decoded = _decode_html_bytes(raw_bytes)
-        if '<a class="tc-item"' in decoded or "<html" in decoded.lower():
-            html_part = decoded
-            ext = "html"
-        else:
-            raise ValueError("В MHTML не найдена HTML часть")
 
-    return BeautifulSoup(html_part, "html.parser"), ext
+    decoded = _decode_html_bytes(raw_bytes)
+    if '<a class="tc-item"' in decoded or "<html" in decoded.lower():
+        return BeautifulSoup(decoded, "html.parser"), "html"
+    raise ValueError("В MHTML не найдена HTML часть")
 
 
 def _detect_currency(raw_text: str) -> tuple[str | None, str | None]:
@@ -202,6 +206,53 @@ def _extract_raw_orders(soup: BeautifulSoup) -> list[_RawOrderRow]:
     return orders
 
 
+def _validate_single_order_row(idx: int, row: _RawOrderRow) -> tuple[ParsedOwnOrder | None, str | None]:
+    has_signal = any(
+        (
+            bool(row.order_id),
+            row.seller_total_minor is not None,
+            bool(row.currency_error),
+            bool(row.category_text),
+        )
+    )
+    title_clean = (row.title_raw or "").strip()
+    if not title_clean and not has_signal:
+        return None, None
+
+    missing: list[str] = [
+        name
+        for name, present in (
+            ("order_id", bool(row.order_id)),
+            ("title_raw", bool(title_clean)),
+            ("seller_total_minor", row.seller_total_minor is not None),
+            ("category_text", bool((row.category_text or "").strip())),
+        )
+        if not present
+    ]
+    oid_label = row.order_id if row.order_id is not None else str(idx)
+    if row.currency_error and set(missing) <= {"seller_total_minor"}:
+        return None, f"Заказ #{oid_label}: ошибка валюты ({row.currency_error})"
+    if missing:
+        return None, f"Заказ #{oid_label}: отсутствуют обязательные поля {missing}"
+    if not row.currency:
+        return None, f"Заказ #{oid_label}: ошибка валюты (валюта не определена)"
+    assert row.order_id is not None
+    assert row.seller_total_minor is not None
+    assert row.category_text is not None
+    if row.seller_total_minor > _MAX_SQLITE_INT:
+        return None, f"Заказ #{oid_label}: сумма выходит за пределы 64-битного целого SQLite"
+    return (
+        ParsedOwnOrder(
+            order_id=row.order_id,
+            title_raw=title_clean,
+            category_text=row.category_text.strip(),
+            seller_total_minor=row.seller_total_minor,
+            currency=row.currency,
+        ),
+        None,
+    )
+
+
 def _validate_raw_orders(raw_orders: list[_RawOrderRow]) -> tuple[tuple[ParsedOwnOrder, ...], tuple[str, ...]]:
     errors: list[str] = []
     valid: list[ParsedOwnOrder] = []
@@ -210,54 +261,12 @@ def _validate_raw_orders(raw_orders: list[_RawOrderRow]) -> tuple[tuple[ParsedOw
     revoked_positions: set[int] = set()
 
     for idx, row in enumerate(raw_orders):
-        has_signal = any(
-            (
-                bool(row.order_id),
-                row.seller_total_minor is not None,
-                bool(row.currency_error),
-                bool(row.category_text),
-            )
-        )
-        title_clean = (row.title_raw or "").strip()
-        if not title_clean and not has_signal:
+        candidate, err = _validate_single_order_row(idx, row)
+        if err is not None:
+            errors.append(err)
             continue
-
-        missing: list[str] = []
-        if not row.order_id:
-            missing.append("order_id")
-        if not title_clean:
-            missing.append("title_raw")
-        if row.seller_total_minor is None:
-            missing.append("seller_total_minor")
-        if not (row.category_text or "").strip():
-            missing.append("category_text")
-
-        oid_label = row.order_id if row.order_id is not None else str(idx)
-        if row.currency_error and set(missing) <= {"seller_total_minor"}:
-            errors.append(f"Заказ #{oid_label}: ошибка валюты ({row.currency_error})")
+        if candidate is None:
             continue
-        if missing:
-            errors.append(f"Заказ #{oid_label}: отсутствуют обязательные поля {missing}")
-            continue
-        if not row.currency:
-            errors.append(f"Заказ #{oid_label}: ошибка валюты (валюта не определена)")
-            continue
-
-        assert row.order_id is not None
-        assert row.seller_total_minor is not None
-        assert row.category_text is not None
-
-        if row.seller_total_minor > _MAX_SQLITE_INT:
-            errors.append(f"Заказ #{oid_label}: сумма выходит за пределы 64-битного целого SQLite")
-            continue
-
-        candidate = ParsedOwnOrder(
-            order_id=row.order_id,
-            title_raw=title_clean,
-            category_text=row.category_text.strip(),
-            seller_total_minor=row.seller_total_minor,
-            currency=row.currency,
-        )
         if candidate.order_id in conflicted_ids:
             errors.append(f"Заказ #{candidate.order_id}: конфликт дублирующегося ID заказа")
             continue
