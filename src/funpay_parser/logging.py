@@ -2,22 +2,30 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import logging
 import re
 import sys
-
-from loguru import logger
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 from funpay_parser.domain.parsing import split_four_part_proxy
 
-LOG_FORMAT = (
-    "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | "
-    "<level>{level: <8}</level> | "
-    "<cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - "
-    "<level>{message}</level>"
-)
+LOGGER_NAME = "funpay_parser"
+LOG_FORMAT = "%(asctime)s.%(msecs)03d | %(levelname)-8s | %(name)s:%(funcName)s:%(lineno)d - %(message)s"
+LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+MAX_LOG_BYTES = 10 * 1024 * 1024
+LOG_BACKUP_COUNT = 5
+
+logger = logging.getLogger(LOGGER_NAME)
 
 _CREDENTIALS_URL_RE = re.compile(r"([a-zA-Z0-9+.-]+://)([^:@/\s]+):([^@/\s]+)@")
+
+
+def _resolve_log_level(level: str) -> int:
+    value = logging.getLevelName(level.upper())
+    if type(value) is not int:
+        raise ValueError(f"Unsupported log level: {level!r}")
+    return value
 
 
 def hide_proxy_credentials(url: str | None) -> str:
@@ -51,38 +59,51 @@ def configure_logging(
     enable_console: bool = True,
     enable_file: bool = True,
     reset_default_sink: bool = True,
-) -> list[int]:
-    """Explicitly configure Loguru console and rotating file sinks, returning added sink IDs."""
-    if reset_default_sink:
-        try:
-            logger.remove(0)
-        except ValueError:
-            pass
+) -> list[logging.Handler]:
+    """Explicitly configure stdlib console and rotating file handlers, returning added handlers."""
+    level_value = _resolve_log_level(level)
+    formatter = logging.Formatter(fmt=LOG_FORMAT, datefmt=LOG_DATE_FORMAT)
 
-    sink_ids: list[int] = []
+    if reset_default_sink:
+        for existing in list(logger.handlers):
+            logger.removeHandler(existing)
+            existing.close()
+
+    logger.setLevel(level_value)
+    logger.propagate = False
+
+    handlers: list[logging.Handler] = []
     if enable_console:
-        sink_ids.append(logger.add(sys.stdout, format=LOG_FORMAT, level=level))
+        console_handler = logging.StreamHandler(sys.stdout)
+        console_handler.setLevel(level_value)
+        console_handler.setFormatter(formatter)
+        logger.addHandler(console_handler)
+        handlers.append(console_handler)
 
     if enable_file and logs_dir is not None:
         resolved_dir = Path(logs_dir)
         resolved_dir.mkdir(parents=True, exist_ok=True)
         log_file = resolved_dir / "funpay_parser.log"
-        sink_ids.append(
-            logger.add(
-                str(log_file),
-                level=level,
-                rotation="10 MB",
-                retention="7 days",
-                compression="zip",
-                encoding="utf-8",
-            )
+        file_handler = RotatingFileHandler(
+            str(log_file),
+            maxBytes=MAX_LOG_BYTES,
+            backupCount=LOG_BACKUP_COUNT,
+            encoding="utf-8",
         )
+        file_handler.setLevel(level_value)
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+        handlers.append(file_handler)
 
-    return sink_ids
+    return handlers
 
 
 __all__ = [
+    "LOGGER_NAME",
+    "LOG_BACKUP_COUNT",
+    "LOG_DATE_FORMAT",
     "LOG_FORMAT",
+    "MAX_LOG_BYTES",
     "configure_logging",
     "hide_proxy_credentials",
     "logger",

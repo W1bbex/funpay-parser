@@ -542,7 +542,7 @@ class FunPayScraper:
         else:
             status = SnapshotStatus.SUCCESS
 
-        logger.success(f"[ID {seller_id}] Готово! Собрано отзывов: {total_reviews}.")
+        logger.info(f"[ID {seller_id}] Готово! Собрано отзывов: {total_reviews}.")
         return ScrapedSeller(
             seller_id=seller_id,
             username=username,

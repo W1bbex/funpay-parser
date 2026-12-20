@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -275,19 +275,52 @@ def test_logging_proxy_redaction_and_explicit_file_sink(tmp_path: Path) -> None:
     logs_dir = tmp_path / "logs"
     assert not logs_dir.exists()
 
-    sink_ids = configure_logging(
+    handlers = configure_logging(
         logs_dir=logs_dir,
         enable_console=False,
         enable_file=True,
         reset_default_sink=False,
     )
+    log_file = logs_dir / "funpay_parser.log"
     try:
-        assert len(sink_ids) == 1
-        assert (logs_dir / "funpay_parser.log").is_file()
-        logger.info("stage0 logging check")
+        import logging
+        from logging.handlers import RotatingFileHandler
+
+        assert len(handlers) == 1
+        file_handler = handlers[0]
+        assert isinstance(file_handler, RotatingFileHandler)
+        assert file_handler.maxBytes == 10 * 1024 * 1024
+        assert file_handler.backupCount == 5
+        assert file_handler.encoding == "utf-8"
+        assert log_file.is_file()
+        logger.info("stdlib logging check")
+        logging.getLogger("funpay_parser.config").warning("child logger check")
+        file_handler.flush()
     finally:
-        for sid in sink_ids:
-            logger.remove(sid)
+        for handler in handlers:
+            logger.removeHandler(handler)
+            handler.close()
+
+    content = log_file.read_text(encoding="utf-8")
+    assert "stdlib logging check" in content
+    assert "child logger check" in content
+
+    reset_handlers = configure_logging(
+        logs_dir=logs_dir,
+        enable_console=True,
+        enable_file=False,
+        reset_default_sink=True,
+    )
+    try:
+        assert len(reset_handlers) == 1
+        assert len(logger.handlers) == 1
+    finally:
+        for handler in reset_handlers:
+            logger.removeHandler(handler)
+            handler.close()
+
+    with pytest.raises(ValueError, match="Unsupported log level"):
+        configure_logging(enable_console=False, enable_file=False, level="NOPE")
 
 
 def test_settings_auto_discovers_legacy_analytics_sqlite3(tmp_path: Path) -> None:

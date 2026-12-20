@@ -138,6 +138,22 @@ def test_module_size_within_limit() -> None:
     assert not violations, f"Oversized modules: {violations}"
 
 
+def test_no_loguru_imports() -> None:
+    violations: list[str] = []
+    for path in _iter_prod_files():
+        rel = path.relative_to(ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "loguru" or alias.name.startswith("loguru."):
+                        violations.append(f"{rel}:{node.lineno} imports {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module == "loguru" or node.module.startswith("loguru."):
+                    violations.append(f"{rel}:{node.lineno} imports {node.module}")
+    assert not violations, f"Forbidden loguru imports found: {violations}"
+
+
 def test_layer_import_boundaries() -> None:
     violations: list[str] = []
     for path in _iter_prod_files():
