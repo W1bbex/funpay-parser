@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
-from io import StringIO
-from pathlib import Path
 import re
 import threading
 import time
+from datetime import datetime, timezone
+from io import StringIO
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -25,7 +25,8 @@ from funpay_parser.domain.models import (
     SnapshotStatus,
 )
 from funpay_parser.services.container import AppServices
-from funpay_parser.ui.tui import menu as tui_menu, views as tui_views
+from funpay_parser.ui.tui import menu as tui_menu
+from funpay_parser.ui.tui import views as tui_views
 from funpay_parser.ui.tui.console import async_confirm, async_input, async_prompt, show_banner
 
 
@@ -338,7 +339,8 @@ def test_tui_no_reviews_snapshot_status_and_strict_reprompt_and_fresh_limited_ca
 def test_tui_renderers_and_flows_modules_are_decoupled_and_reexported() -> None:
     import ast
 
-    from funpay_parser.ui.tui import flows as tui_flows, renderers as tui_renderers
+    from funpay_parser.ui.tui import flows as tui_flows
+    from funpay_parser.ui.tui import renderers as tui_renderers
 
     for name in (
         "render_market_analytics",
@@ -466,3 +468,258 @@ def test_tui_proxy_manager_and_single_seller_not_found(tmp_path: Path) -> None:
     buf.seek(0)
     asyncio.run(tui_views.run_single_seller_view(services, target_console=con, stream=StringIO("404\nвсе\n\n")))
     assert "не найден на FunPay (404)" in buf.getvalue()
+
+
+def _make_tui_services(tmp_path: Path) -> AppServices:
+    from funpay_parser.services.export_service import ExportService
+    from funpay_parser.services.import_service import ImportService
+    from funpay_parser.services.proxy_service import ProxyService
+    from funpay_parser.services.scrape_service import ScrapeService
+    from funpay_parser.storage.db import Database
+    from funpay_parser.storage.raw_lake import RawLake
+    from funpay_parser.storage.repositories import (
+        AnalyticsQueries,
+        OrdersRepository,
+        ProxyHealthRepository,
+        RunsRepository,
+        SellersRepository,
+    )
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        db_path=tmp_path / "data" / "funpay_parser.sqlite3",
+        raw_dir=tmp_path / "data" / "raw",
+        logs_dir=tmp_path / "data" / "logs",
+        proxies_file=tmp_path / "proxies.txt",
+    )
+    db = Database(settings)
+    db.init_schema()
+    lake = RawLake(settings.raw_dir)
+    runs_repo = RunsRepository(db)
+    sellers_repo = SellersRepository(db, lake)
+    orders_repo = OrdersRepository(db, lake)
+    proxies_repo = ProxyHealthRepository(db)
+    analytics = AnalyticsQueries(db)
+    proxy_service = ProxyService(settings=settings, db=db, proxies_repo=proxies_repo, proxy_ranker=object())  # type: ignore[arg-type]
+    return AppServices(
+        settings=settings,
+        db=db,
+        raw_lake=lake,
+        runs_repo=runs_repo,
+        sellers_repo=sellers_repo,
+        orders_repo=orders_repo,
+        proxies_repo=proxies_repo,
+        analytics=analytics,
+        scrape_service=ScrapeService(
+            settings=settings,
+            db=db,
+            runs_repo=runs_repo,
+            sellers_repo=sellers_repo,
+            proxies_repo=proxies_repo,
+            scraper=object(),  # type: ignore[arg-type]
+            queue_source=object(),  # type: ignore[arg-type]
+            proxy_ranker=object(),  # type: ignore[arg-type]
+            proxy_service=proxy_service,
+        ),
+        import_service=ImportService(db=db, sellers_repo=sellers_repo, orders_repo=orders_repo),
+        export_service=ExportService(analytics=analytics),
+        proxy_service=proxy_service,
+    )
+
+
+def test_tui_flows_analytics_scrape_single_seller_and_proxy_calibration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from funpay_parser.domain.models import (
+        CategoryData,
+        LotFilterStatus,
+        ParsedLot,
+        ParsedReview,
+        ProxyScope,
+        RunItemStatus,
+        ScrapedSeller,
+    )
+    from funpay_parser.services.scrape_service import ScrapeProgressEvent
+    from funpay_parser.ui.tui import flows as tui_flows
+
+    services = _make_tui_services(tmp_path)
+    t0 = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    run = services.runs_repo.create_run(source="rmthub", target_count=1, started_at_utc=t0)
+    services.runs_repo.enqueue_sellers(run.run_id, [(77, 1)], updated_at_utc=t0)
+    lot = ParsedLot(lot_id=501, section_name="Steam", title="Key", price_minor=10000)
+    review = ParsedReview(
+        category_name="Steam",
+        price_minor=10000,
+        rating=5,
+        text="ok",
+        date_text="today",
+        order_id="ORD-77",
+    )
+    scraped = ScrapedSeller(
+        seller_id=77,
+        username="FlowSeller",
+        collected_at_utc=t0,
+        currency="RUB",
+        total_reviews=1,
+        rating=5.0,
+        status=SnapshotStatus.SUCCESS,
+        categories=(
+            CategoryData(
+                name="Steam",
+                reviews=(review,),
+                candidate_lots=(lot,),
+                lot_filter_status=LotFilterStatus.FILTERED_EXACT,
+            ),
+        ),
+        active_lots=(lot,),
+    )
+    snapshot_id = services.sellers_repo.save_scraped_seller(scraped, ingested_at_utc=t0)
+    services.runs_repo.mark_item_result(
+        run.run_id,
+        77,
+        status=RunItemStatus.COMPLETED,
+        raw_snapshot_id=snapshot_id,
+        reused_snapshot=False,
+        updated_at_utc=t0,
+    )
+    services.runs_repo.finish_run(run.run_id, status=ScrapeRunStatus.COMPLETED, finished_at_utc=t0)
+
+    buf = StringIO()
+    con = Console(file=buf, force_terminal=False, width=140)
+
+    # Market analytics: toggle latest/global, export JSON, export CSV, exit
+    asyncio.run(tui_flows.run_market_analytics_view(services, target_console=con, stream=StringIO("1\n2\n3\n0\n")))
+    assert (services.settings.data_dir / "exports" / "market_analytics.json").is_file()
+    assert (services.settings.data_dir / "exports" / "market_analytics.csv").is_file()
+    assert "JSON сохранён" in buf.getvalue()
+    assert "CSV сохранён" in buf.getvalue()
+
+    # Full scrape flow with invalid-then-valid prompts and progress callback
+    run_res = ScrapeRunResult(
+        run_id=run.run_id,
+        status=ScrapeRunStatus.COMPLETED,
+        parsed_count=1,
+        partial_count=0,
+        limited_count=0,
+        not_found_count=0,
+        failed_count=0,
+        reused_count=0,
+        new_reviews_total=1,
+        started_at_utc=t0,
+        finished_at_utc=t0,
+    )
+
+    async def _stub_scrape(**kwargs: object) -> ScrapeRunResult:
+        cb = kwargs.get("on_progress")
+        if callable(cb):
+            cb(
+                ScrapeProgressEvent(
+                    run_id=run.run_id,
+                    seller_id=77,
+                    status=RunItemStatus.COMPLETED,
+                    completed_so_far=1,
+                    total_items=1,
+                )
+            )
+        return run_res
+
+    monkeypatch.setattr(services.scrape_service, "run_rmthub_queue_scrape", _stub_scrape)
+    buf.truncate(0)
+    buf.seek(0)
+    asyncio.run(
+        tui_flows.run_full_scrape_view(
+            services,
+            target_console=con,
+            stream=StringIO("0\n1\nbad\nвсе\n-1\n1,5\n\n"),
+        )
+    )
+    assert "Некорректное значение" in buf.getvalue()
+    assert f"Сводка запуска #{run.run_id}" in buf.getvalue()
+
+    # Single seller: invalid input, cached SQLite view, None result, error result
+    buf.truncate(0)
+    buf.seek(0)
+    asyncio.run(tui_flows.run_single_seller_view(services, target_console=con, stream=StringIO("not-an-id\n\n")))
+    assert "Некорректный ID" in buf.getvalue()
+
+    buf.truncate(0)
+    buf.seek(0)
+    asyncio.run(tui_flows.run_single_seller_view(services, target_console=con, stream=StringIO("77\n1\n\n")))
+    assert "FlowSeller" in buf.getvalue()
+
+    async def _scrape_none(*args: object, **kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(services.scrape_service, "scrape_single_seller", _scrape_none)
+    buf.truncate(0)
+    buf.seek(0)
+    asyncio.run(tui_flows.run_single_seller_view(services, target_console=con, stream=StringIO("888\nвсе\n\n")))
+    assert "Не удалось собрать профиль" in buf.getvalue()
+
+    async def _scrape_boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("boom via http://user:secret@10.0.0.1:8080")
+
+    monkeypatch.setattr(services.scrape_service, "scrape_single_seller", _scrape_boom)
+    buf.truncate(0)
+    buf.seek(0)
+    asyncio.run(tui_flows.run_single_seller_view(services, target_console=con, stream=StringIO("889\nвсе\n\n")))
+    assert "secret" not in buf.getvalue()
+    assert "Ошибка парсинга" in buf.getvalue()
+
+    # Proxy manager: exit, non-win32 open notice, empty calibrate
+    buf.truncate(0)
+    buf.seek(0)
+    asyncio.run(tui_flows.run_proxy_manager_view(services, target_console=con, stream=StringIO("0\n")))
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    buf.truncate(0)
+    buf.seek(0)
+    asyncio.run(tui_flows.run_proxy_manager_view(services, target_console=con, stream=StringIO("2\n\n")))
+    assert "Откройте файл" in buf.getvalue()
+
+    async def _empty_calibrate(**kwargs: object) -> list[ProxyPingResult]:
+        return []
+
+    monkeypatch.setattr(services.proxy_service, "calibrate_proxies", _empty_calibrate)
+    services.settings.proxies_file.write_text("", encoding="utf-8")
+    buf.truncate(0)
+    buf.seek(0)
+    asyncio.run(tui_flows.run_proxy_manager_view(services, target_console=con, stream=StringIO("1\n\n")))
+    assert "Список прокси пуст" in buf.getvalue()
+    assert services.proxies_repo.list_banned(ProxyScope.FUNPAY) == set()
+
+
+def test_tui_menu_interrupt_exception_eof_and_console_eof(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = _make_tui_services(tmp_path)
+    buf = StringIO()
+    con = Console(file=buf, force_terminal=False, width=120)
+
+    # EOFError from async_input exits menu cleanly
+    with pytest.raises(EOFError):
+        asyncio.run(async_input(stream=StringIO("")))
+    asyncio.run(tui_menu.run_main_menu_async(services, target_console=con, stream=StringIO(""), clear_screen=False))
+    assert "Выход из программы" in buf.getvalue()
+
+    # Invalid prompt choice retries until valid
+    buf.truncate(0)
+    buf.seek(0)
+    chosen = asyncio.run(
+        async_prompt("Pick", choices=["1", "2"], stream=StringIO("9\n2\n"), target_console=con)
+    )
+    assert chosen == "2"
+
+    # Generic error inside menu loop prints error and returns on EOF
+    def _boom_count() -> int:
+        raise RuntimeError("db hiccup")
+
+    monkeypatch.setattr(services.analytics, "count_sellers", _boom_count)
+    buf.truncate(0)
+    buf.seek(0)
+    asyncio.run(tui_menu.run_main_menu_async(services, target_console=con, stream=StringIO(""), clear_screen=False))
+    assert "Ошибка выполнения" in buf.getvalue()
