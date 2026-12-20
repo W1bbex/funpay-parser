@@ -5,11 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
-import threading
-from typing import TypeVar
 
 from funpay_parser.collectors.protocols import ProfileScraper
 from funpay_parser.config import Settings
@@ -17,6 +14,7 @@ from funpay_parser.domain.errors import SellerNotFoundError
 from funpay_parser.domain.models import (
     ProxyScope,
     RunItemStatus,
+    ScrapedSeller,
     ScrapeRunResult,
     ScrapeRunStatus,
     SnapshotStatus,
@@ -24,111 +22,18 @@ from funpay_parser.domain.models import (
 from funpay_parser.domain.time_utils import ensure_utc
 from funpay_parser.logging import logger, sanitize_proxy_secrets
 from funpay_parser.services.proxy_service import ProxyService
+from funpay_parser.services.run_context import (
+    RunExecutionContext,
+    ScrapeProgressEvent,
+    compute_final_run_status,
+    map_snapshot_to_item_status,
+)
 from funpay_parser.storage.locks import interprocess_file_lock
 from funpay_parser.storage.repositories import (
     ProxyHealthRepository,
     RunsRepository,
     SellersRepository,
 )
-
-_T = TypeVar("_T")
-
-
-@dataclass(frozen=True, slots=True)
-class ScrapeProgressEvent:
-    """Progress notification emitted as sellers finish inside an orchestrated run."""
-
-    run_id: int
-    seller_id: int
-    status: RunItemStatus
-    completed_so_far: int
-    total_items: int
-    reused: bool = False
-    reviews_collected: int = 0
-
-
-def _map_snapshot_to_item_status(status: SnapshotStatus) -> RunItemStatus:
-    if status is SnapshotStatus.SUCCESS:
-        return RunItemStatus.COMPLETED
-    if status is SnapshotStatus.PARTIAL:
-        return RunItemStatus.PARTIAL
-    if status is SnapshotStatus.LIMITED:
-        return RunItemStatus.LIMITED
-    return RunItemStatus.FAILED
-
-
-def _compute_final_run_status(
-    *,
-    total_items: int,
-    completed_count: int,
-    partial_count: int,
-    limited_count: int,
-    not_found_count: int,
-    failed_count: int,
-    has_failed_pages: bool,
-) -> ScrapeRunStatus:
-    if total_items == 0:
-        return ScrapeRunStatus.FAILED if has_failed_pages else ScrapeRunStatus.COMPLETED
-    if completed_count == total_items and not has_failed_pages:
-        return ScrapeRunStatus.COMPLETED
-    if completed_count + partial_count + limited_count + not_found_count > 0:
-        return ScrapeRunStatus.PARTIAL
-    if failed_count > 0 or has_failed_pages:
-        return ScrapeRunStatus.FAILED
-    return ScrapeRunStatus.COMPLETED
-
-
-@dataclass(slots=True)
-class _RunExecutionContext:
-    """Mutable per-run synchronization, progress, and cancellation state."""
-
-    run_id: int
-    total_items: int
-    max_reviews: int | None
-    max_snapshot_age_seconds: float | None
-    on_progress: Callable[[ScrapeProgressEvent], None] | None
-    completed_so_far: int = 0
-    new_reviews_total: int = 0
-    progress_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    cancel_event: threading.Event = field(default_factory=threading.Event)
-    db_op_lock: threading.Lock = field(default_factory=threading.Lock)
-
-    async def run_db_op(self, fn: Callable[[], _T]) -> tuple[bool, _T | None]:
-        """Execute fn under db_op_lock, skipping execution once cancelled."""
-
-        def _guarded() -> tuple[bool, _T | None]:
-            with self.db_op_lock:
-                if self.cancel_event.is_set():
-                    return False, None
-                return True, fn()
-
-        return await asyncio.to_thread(_guarded)
-
-    async def emit(
-        self,
-        seller_id: int,
-        status: RunItemStatus,
-        *,
-        reused: bool = False,
-        reviews_collected: int = 0,
-    ) -> None:
-        """Advance counters safely and dispatch an optional progress event."""
-        async with self.progress_lock:
-            self.completed_so_far += 1
-            self.new_reviews_total += reviews_collected
-            snapshot_completed = self.completed_so_far
-        if self.on_progress is not None:
-            self.on_progress(
-                ScrapeProgressEvent(
-                    run_id=self.run_id,
-                    seller_id=seller_id,
-                    status=status,
-                    completed_so_far=snapshot_completed,
-                    total_items=self.total_items,
-                    reused=reused,
-                    reviews_collected=reviews_collected,
-                )
-            )
 
 
 class RunExecutor:
@@ -187,7 +92,7 @@ class RunExecutor:
 
     async def _try_reuse_fresh_snapshot(
         self,
-        ctx: _RunExecutionContext,
+        ctx: RunExecutionContext,
         seller_id: int,
     ) -> tuple[bool, bool]:
         if ctx.max_snapshot_age_seconds is None:
@@ -217,17 +122,12 @@ class RunExecutor:
         )
         if not ok_mark:
             return False, False
-        await ctx.emit(
-            seller_id,
-            RunItemStatus.COMPLETED,
-            reused=True,
-            reviews_collected=0,
-        )
+        await ctx.emit(seller_id, RunItemStatus.COMPLETED, reused=True, reviews_collected=0)
         return True, True
 
     async def _mark_proxy_outcome(
         self,
-        ctx: _RunExecutionContext,
+        ctx: RunExecutionContext,
         *,
         worker_proxy: str | None,
         succeeded: bool,
@@ -251,7 +151,7 @@ class RunExecutor:
 
     async def _mark_item_failed(
         self,
-        ctx: _RunExecutionContext,
+        ctx: RunExecutionContext,
         seller_id: int,
         *,
         error_text: str,
@@ -272,60 +172,21 @@ class RunExecutor:
         await ctx.emit(seller_id, status)
         return True
 
-    async def _process_claimed_item(
+    async def _save_scraped_item(
         self,
-        ctx: _RunExecutionContext,
+        ctx: RunExecutionContext,
         seller_id: int,
         worker_proxy: str | None,
+        scraped: ScrapedSeller,
     ) -> bool:
-        keep_running, reused = await self._try_reuse_fresh_snapshot(ctx, seller_id)
-        if not keep_running:
-            return False
-        if reused:
-            return True
-
-        try:
-            scraped = await self._scraper.scrape_seller(
-                seller_id,
-                proxy=worker_proxy,
-                max_reviews=ctx.max_reviews,
-                raise_not_found=True,
-            )
-        except (asyncio.CancelledError, KeyboardInterrupt):
-            raise
-        except SellerNotFoundError as exc:
-            return await self._mark_item_failed(
-                ctx,
-                seller_id,
-                status=RunItemStatus.NOT_FOUND,
-                error_text=str(exc),
-            )
-        except Exception as exc:
-            safe_err = sanitize_proxy_secrets(str(exc), worker_proxy)
-            await self._mark_proxy_outcome(ctx, worker_proxy=worker_proxy, succeeded=False, error_text=safe_err)
-            return await self._mark_item_failed(ctx, seller_id, error_text=safe_err)
-
-        if scraped is None or scraped.status is SnapshotStatus.FAILED:
-            await self._mark_proxy_outcome(
-                ctx,
-                worker_proxy=worker_proxy,
-                succeeded=False,
-                error_text="Scrape failed",
-            )
-            return await self._mark_item_failed(ctx, seller_id, error_text="Не удалось собрать профиль")
-
         now_ts = ensure_utc(self._now())
         try:
             ok_save, snap_id = await ctx.run_db_op(
-                partial(
-                    self._sellers_repo.save_scraped_seller,
-                    scraped,
-                    ingested_at_utc=now_ts,
-                )
+                partial(self._sellers_repo.save_scraped_seller, scraped, ingested_at_utc=now_ts)
             )
             if not ok_save or snap_id is None:
                 return False
-            item_status = _map_snapshot_to_item_status(scraped.status)
+            item_status = map_snapshot_to_item_status(scraped.status)
             ok_mark, _ = await ctx.run_db_op(
                 partial(
                     self._runs_repo.mark_item_result,
@@ -346,24 +207,48 @@ class RunExecutor:
             logger.warning(f"[Запуск #{ctx.run_id}] Ошибка сохранения продавца #{seller_id}: {safe_err}")
             return await self._mark_item_failed(ctx, seller_id, error_text=safe_err)
 
-        if not await self._mark_proxy_outcome(
-            ctx,
-            worker_proxy=worker_proxy,
-            succeeded=True,
-            checked_at=now_ts,
-        ):
+        if not await self._mark_proxy_outcome(ctx, worker_proxy=worker_proxy, succeeded=True, checked_at=now_ts):
             return False
-        await ctx.emit(
-            seller_id,
-            item_status,
-            reused=False,
-            reviews_collected=scraped.total_reviews,
-        )
+        await ctx.emit(seller_id, item_status, reused=False, reviews_collected=scraped.total_reviews)
         return True
+
+    async def _process_claimed_item(
+        self,
+        ctx: RunExecutionContext,
+        seller_id: int,
+        worker_proxy: str | None,
+    ) -> bool:
+        keep_running, reused = await self._try_reuse_fresh_snapshot(ctx, seller_id)
+        if not keep_running:
+            return False
+        if reused:
+            return True
+
+        try:
+            scraped = await self._scraper.scrape_seller(
+                seller_id,
+                proxy=worker_proxy,
+                max_reviews=ctx.max_reviews,
+                raise_not_found=True,
+            )
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            raise
+        except SellerNotFoundError as exc:
+            return await self._mark_item_failed(ctx, seller_id, status=RunItemStatus.NOT_FOUND, error_text=str(exc))
+        except Exception as exc:
+            safe_err = sanitize_proxy_secrets(str(exc), worker_proxy)
+            await self._mark_proxy_outcome(ctx, worker_proxy=worker_proxy, succeeded=False, error_text=safe_err)
+            return await self._mark_item_failed(ctx, seller_id, error_text=safe_err)
+
+        if scraped is None or scraped.status is SnapshotStatus.FAILED:
+            await self._mark_proxy_outcome(ctx, worker_proxy=worker_proxy, succeeded=False, error_text="Scrape failed")
+            return await self._mark_item_failed(ctx, seller_id, error_text="Не удалось собрать профиль")
+
+        return await self._save_scraped_item(ctx, seller_id, worker_proxy, scraped)
 
     async def _abort_run(
         self,
-        ctx: _RunExecutionContext,
+        ctx: RunExecutionContext,
         workers: Sequence[asyncio.Task[None]],
         *,
         status: ScrapeRunStatus,
@@ -375,16 +260,12 @@ class RunExecutor:
                 task.cancel()
         if workers:
             await asyncio.gather(*workers, return_exceptions=True)
-        # Drain any single in-flight DB thread call inside db_op_lock before resetting status.
+
         def restore_run() -> None:
             with ctx.db_op_lock:
                 now_ts = ensure_utc(self._now())
                 self._runs_repo.requeue_in_progress(ctx.run_id, updated_at_utc=now_ts)
-                self._runs_repo.finish_run(
-                    ctx.run_id,
-                    status=status,
-                    finished_at_utc=now_ts,
-                )
+                self._runs_repo.finish_run(ctx.run_id, status=status, finished_at_utc=now_ts)
 
         try:
             await asyncio.to_thread(restore_run)
@@ -392,12 +273,7 @@ class RunExecutor:
             logger.error(f"Не удалось завершить аварийную очистку запуска #{ctx.run_id}: {cleanup_exc}")
         logger.warning(log_message)
 
-    async def _finish_run_after_early_abort(
-        self,
-        run_id: int,
-        *,
-        status: ScrapeRunStatus,
-    ) -> None:
+    async def _finish_run_after_early_abort(self, run_id: int, *, status: ScrapeRunStatus) -> None:
         try:
             finished_at = ensure_utc(self._now())
             await asyncio.to_thread(
@@ -406,7 +282,7 @@ class RunExecutor:
         except Exception as cleanup_exc:
             logger.error(f"Не удалось завершить аварийную очистку запуска #{run_id}: {cleanup_exc}")
 
-    async def _finalize_run(self, ctx: _RunExecutionContext) -> ScrapeRunResult:
+    async def _finalize_run(self, ctx: RunExecutionContext) -> ScrapeRunResult:
         final_items = await asyncio.to_thread(self._runs_repo.list_items, ctx.run_id)
         failed_pages = await asyncio.to_thread(self._runs_repo.list_failed_pages, ctx.run_id)
 
@@ -420,7 +296,7 @@ class RunExecutor:
         not_found_count = sum(1 for it in final_items if it.status is RunItemStatus.NOT_FOUND)
         failed_count = sum(1 for it in final_items if it.status is RunItemStatus.FAILED)
 
-        final_status = _compute_final_run_status(
+        final_status = compute_final_run_status(
             total_items=len(final_items),
             completed_count=completed_total,
             partial_count=partial_count,
@@ -464,7 +340,7 @@ class RunExecutor:
         """Execute all pending items for run_id under the caller's run lock."""
         await asyncio.to_thread(self._runs_repo.mark_run_running, run_id)
 
-        ctx: _RunExecutionContext | None = None
+        ctx: RunExecutionContext | None = None
         workers: list[asyncio.Task[None]] = []
 
         async def _worker(worker_proxy: str | None) -> None:
@@ -490,7 +366,7 @@ class RunExecutor:
                 eff_concurrency=eff_concurrency,
                 allow_direct_fallback=allow_direct_fallback,
             )
-            ctx = _RunExecutionContext(
+            ctx = RunExecutionContext(
                 run_id=run_id,
                 total_items=len(all_items),
                 max_reviews=max_reviews,
@@ -510,9 +386,7 @@ class RunExecutor:
                     log_message=f"Запуск #{run_id} прерван пользователем; прогресс сохранён в SQLite.",
                 )
             else:
-                await self._finish_run_after_early_abort(
-                    run_id, status=ScrapeRunStatus.INTERRUPTED
-                )
+                await self._finish_run_after_early_abort(run_id, status=ScrapeRunStatus.INTERRUPTED)
             raise
         except Exception as exc:
             if ctx is not None:
@@ -523,9 +397,7 @@ class RunExecutor:
                     log_message=f"Запуск #{run_id} аварийно остановлен из-за ошибки: {sanitize_proxy_secrets(str(exc))}",
                 )
             else:
-                await self._finish_run_after_early_abort(
-                    run_id, status=ScrapeRunStatus.FAILED
-                )
+                await self._finish_run_after_early_abort(run_id, status=ScrapeRunStatus.FAILED)
             raise
 
 

@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import datetime
-import math
 
 from funpay_parser.collectors.protocols import (
     ProfileScraper,
     ProxyPingResult,
     ProxyRanker,
     QueueSource,
+    RmtHubFetchResult,
 )
 from funpay_parser.config import Settings
 from funpay_parser.domain.models import (
@@ -271,6 +272,41 @@ class ScrapeService:
                 on_progress=on_progress,
             )
 
+    def _record_rmt_fetch_result(
+        self,
+        run_id: int,
+        fetch_res: RmtHubFetchResult,
+        *,
+        pages_to_retry: list[int] | None,
+        existing_item_ids: set[int],
+        remaining_cap: int | None,
+        checked_at: datetime,
+    ) -> None:
+        for outcome in fetch_res.proxy_outcomes:
+            self._proxies_repo.upsert_result(
+                proxy_url=outcome.proxy_url,
+                scope=ProxyScope.RMTHUB,
+                latency_ms=outcome.latency_ms,
+                succeeded=outcome.succeeded,
+                banned=outcome.banned,
+                error_text=outcome.error_text,
+                checked_at_utc=checked_at,
+            )
+        if pages_to_retry is not None:
+            resolved_pages = [p for p in pages_to_retry if p not in fetch_res.failed_pages]
+            if resolved_pages:
+                self._runs_repo.clear_failed_pages(run_id, resolved_pages)
+        if fetch_res.failed_pages:
+            self._runs_repo.save_failed_pages(run_id, fetch_res.failed_pages, updated_at_utc=checked_at)
+        if fetch_res.sellers:
+            candidates = [
+                (sid, rev_cnt) for sid, rev_cnt in fetch_res.sellers if sid not in existing_item_ids
+            ]
+            if remaining_cap is not None:
+                candidates = candidates[:remaining_cap]
+            if candidates:
+                self._runs_repo.enqueue_sellers(run_id, candidates, updated_at_utc=checked_at)
+
     async def _fetch_and_enqueue_rmthub_queue(
         self,
         run_id: int,
@@ -319,44 +355,15 @@ class ScrapeService:
             raise
 
         checked_at = ensure_utc(self._now())
-
-        def _record_rmt_results() -> None:
-            for outcome in fetch_res.proxy_outcomes:
-                self._proxies_repo.upsert_result(
-                    proxy_url=outcome.proxy_url,
-                    scope=ProxyScope.RMTHUB,
-                    latency_ms=outcome.latency_ms,
-                    succeeded=outcome.succeeded,
-                    banned=outcome.banned,
-                    error_text=outcome.error_text,
-                    checked_at_utc=checked_at,
-                )
-            if pages_to_retry is not None:
-                resolved_pages = [p for p in pages_to_retry if p not in fetch_res.failed_pages]
-                if resolved_pages:
-                    self._runs_repo.clear_failed_pages(run_id, resolved_pages)
-            if fetch_res.failed_pages:
-                self._runs_repo.save_failed_pages(
-                    run_id,
-                    fetch_res.failed_pages,
-                    updated_at_utc=checked_at,
-                )
-            if fetch_res.sellers:
-                candidates = [
-                    (sid, rev_cnt)
-                    for sid, rev_cnt in fetch_res.sellers
-                    if sid not in existing_item_ids
-                ]
-                if remaining_cap is not None:
-                    candidates = candidates[:remaining_cap]
-                if candidates:
-                    self._runs_repo.enqueue_sellers(
-                        run_id,
-                        candidates,
-                        updated_at_utc=checked_at,
-                    )
-
-        await asyncio.to_thread(_record_rmt_results)
+        await asyncio.to_thread(
+            self._record_rmt_fetch_result,
+            run_id,
+            fetch_res,
+            pages_to_retry=pages_to_retry,
+            existing_item_ids=existing_item_ids,
+            remaining_cap=remaining_cap,
+            checked_at=checked_at,
+        )
 
     async def run_sellers_scrape(
         self,
