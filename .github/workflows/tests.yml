@@ -49,9 +49,55 @@ jobs:
         mypy --strict src/funpay_parser
         mypy src/ main.py
 
-    - name: Run test suite
+    - name: Run test suite (Windows)
+      if: runner.os == 'Windows'
       run: |
-        pytest -q --cov=funpay_parser --cov-report=term-missing:skip-covered --cov-fail-under=82 --junitxml=junit.xml
+        pytest -q -m "not linux" --cov=funpay_parser --cov-report=term-missing:skip-covered --cov-fail-under=85 --junitxml=junit.xml
+
+    - name: Run test suite (POSIX)
+      if: runner.os != 'Windows'
+      run: |
+        pytest -q -m "not windows" --cov=funpay_parser --cov-report=term-missing:skip-covered --cov-fail-under=85 --junitxml=junit.xml
+
+    - name: Enforce per-zone coverage floors
+      shell: python
+      run: |
+        import sys
+        from collections import defaultdict
+        from pathlib import Path
+
+        import coverage
+
+        floors = {
+            "domain": 85.0,
+            "services": 85.0,
+            "storage": 85.0,
+            "ui": 70.0,
+        }
+        root = Path.cwd().resolve()
+        cov = coverage.Coverage(data_file=str(root / ".cache" / ".coverage"))
+        cov.load()
+        totals = defaultdict(lambda: [0, 0])
+        for fname in cov.get_data().measured_files():
+            try:
+                rel = Path(fname).resolve().relative_to(root / "src" / "funpay_parser").as_posix()
+            except ValueError:
+                continue
+            _, stmts, _, missing, _ = cov.analysis2(fname)
+            zone = rel.split("/", 1)[0] if "/" in rel else "(root)"
+            totals[zone][0] += len(stmts)
+            totals[zone][1] += len(missing)
+
+        failed = []
+        for zone, floor in floors.items():
+            stmts, miss = totals[zone]
+            pct = 100.0 * (stmts - miss) / stmts if stmts else 100.0
+            print(f"zone {zone}: {pct:.1f}% ({stmts - miss}/{stmts}, floor {floor:.1f}%)")
+            if pct < floor:
+                failed.append(f"{zone} ({pct:.1f}% < {floor:.1f}%)")
+        if failed:
+            print("Per-zone coverage check failed:", ", ".join(failed), file=sys.stderr)
+            sys.exit(1)
 
     - name: Non-editable wheel smoke test
       shell: python

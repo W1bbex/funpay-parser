@@ -63,59 +63,28 @@ src = ["src"]
 select = ["E", "F", "W", "I", "B", "UP", "PIE", "T201", "C901", "PLW0603", "ASYNC"]
 ignore = [
     "E501",  # line too long (handled by line-length/formatter)
-    "E402",  # module level import not at top of file
 ]
 
 [tool.ruff.lint.mccabe]
-max-complexity = 12
+max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["E701", "E702", "E741", "F841", "T201", "C901", "I001"]
-"tests/**/*.py" = ["E701", "E702", "E741", "F841", "T201", "C901", "I001"]
-"src/funpay_parser/ui/tui/console.py" = ["T201", "C901", "I001"]
-# Ratchet: pre-existing legacy debt (shrink-only)
-"src/funpay_parser/collectors/funpay.py" = ["C901", "I001"]
-"src/funpay_parser/collectors/funpay_profile_html.py" = ["I001"]
-"src/funpay_parser/collectors/own_orders.py" = ["C901", "I001"]
-"src/funpay_parser/collectors/proxies.py" = ["I001"]
-"src/funpay_parser/collectors/rmthub.py" = ["I001"]
-"src/funpay_parser/config.py" = ["I001"]
-"src/funpay_parser/domain/lot_filter.py" = ["I001"]
-"src/funpay_parser/domain/money.py" = ["I001"]
-"src/funpay_parser/logging.py" = ["I001"]
-"src/funpay_parser/services/_run_executor.py" = ["I001"]
-"src/funpay_parser/services/export_service.py" = ["I001"]
-"src/funpay_parser/services/proxy_service.py" = ["I001"]
-"src/funpay_parser/services/scrape_service.py" = ["I001"]
-"src/funpay_parser/storage/db.py" = ["C901", "I001"]
-"src/funpay_parser/storage/locks.py" = ["C901", "I001"]
-"src/funpay_parser/storage/raw_lake.py" = ["I001"]
-"src/funpay_parser/storage/repositories/_projection.py" = ["C901", "I001"]
-"src/funpay_parser/storage/repositories/_seller_writes.py" = ["I001"]
-"src/funpay_parser/storage/repositories/analytics.py" = ["I001"]
-"src/funpay_parser/storage/repositories/orders.py" = ["I001"]
-"src/funpay_parser/storage/repositories/proxies.py" = ["I001"]
-"src/funpay_parser/storage/repositories/runs.py" = ["I001"]
-"src/funpay_parser/storage/repositories/sellers.py" = ["I001"]
-"src/funpay_parser/ui/cli.py" = ["C901", "I001"]
-"src/funpay_parser/ui/tui/flows.py" = ["I001"]
+"tests/**/*.py" = ["T201", "C901"]
+"src/funpay_parser/ui/tui/console.py" = ["T201"]
 
 [tool.mypy]
 python_version = "3.10"
 warn_return_any = true
 warn_unused_configs = true
 ignore_missing_imports = true
-check_untyped_defs = true
-warn_redundant_casts = true
-cache_dir = ".cache/mypy"
-
-[[tool.mypy.overrides]]
-module = ["funpay_parser.*"]
 disallow_untyped_defs = true
 disallow_incomplete_defs = true
+check_untyped_defs = true
 no_implicit_optional = true
+warn_redundant_casts = true
 warn_unused_ignores = true
 strict_equality = true
+cache_dir = ".cache/mypy"
 
 [tool.coverage.run]
 data_file = ".cache/.coverage"

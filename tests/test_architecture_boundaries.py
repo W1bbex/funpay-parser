@@ -6,7 +6,7 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PROD_TARGETS: tuple[Path, ...] = (ROOT / "src" / "funpay_parser",)
+PROD_TARGETS: tuple[Path, ...] = (ROOT / "src" / "funpay_parser", ROOT / "main.py")
 INTERNAL_PACKAGES: frozenset[str] = frozenset({"funpay_parser"})
 TESTS_ROOT = ROOT / "tests"
 MAX_MODULE_LOC = 500
@@ -14,15 +14,7 @@ _SKIP_PARTS = {".venv", "venv", "__pycache__", ".git", ".cache", "build", "dist"
 
 CLI_PRINT_ALLOWLIST: frozenset[str] = frozenset({"src/funpay_parser/ui/tui/console.py"})
 ENV_READ_ALLOWLIST: frozenset[str] = frozenset({"src/funpay_parser/config.py"})
-# Ratchet: pre-existing legacy debt (shrink-only)
-LEGACY_OVERSIZED_ALLOWLIST: frozenset[str] = frozenset(
-    {
-        "src/funpay_parser/collectors/funpay.py",
-        "src/funpay_parser/services/_run_executor.py",
-        "src/funpay_parser/storage/repositories/_seller_writes.py",
-        "src/funpay_parser/storage/repositories/analytics.py",
-    }
-)
+LEGACY_OVERSIZED_ALLOWLIST: frozenset[str] = frozenset()
 
 FORBIDDEN_LAYER_IMPORTS: dict[str, tuple[str, ...]] = {
     "domain": (
@@ -41,7 +33,12 @@ FORBIDDEN_LAYER_IMPORTS: dict[str, tuple[str, ...]] = {
         "funpay_parser.ui",
         "funpay_parser.storage",
         "funpay_parser.services",
+        "rich",
         "sqlite3",
+    ),
+    "services": (
+        "funpay_parser.ui",
+        "rich",
     ),
     "ui": (
         "sqlite3",

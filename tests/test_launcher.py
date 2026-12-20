@@ -1,16 +1,18 @@
 """Exercise the Windows launcher without a preinstalled source package."""
 
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 
-@pytest.mark.skipif(os.name != "nt", reason="The .bat launcher is Windows-specific")
+@pytest.mark.windows
 def test_launcher_installs_own_package_before_opening_menu(tmp_path):
+    if os.name != "nt":
+        pytest.skip("The .bat launcher is Windows-specific")
     repo = Path(__file__).resolve().parents[1]
     checkout = tmp_path / "fresh checkout"
     checkout.mkdir()
