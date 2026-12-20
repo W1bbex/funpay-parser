@@ -7,10 +7,10 @@ for uniform cross-table SQLite arithmetic.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import math
 import re
+from collections.abc import Iterable
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 _CURRENCY_TOKEN_PATTERN = r"(?:[₽$€¥£₴₸]|(?:RUB|RUR|USD|EUR|UAH|KZT|BYN|GBP|JPY|руб\.?|р\.?))"
 _CURRENCY_CODE_MAP: dict[str, str] = {
@@ -124,6 +124,16 @@ def decimal_to_minor(value: Decimal) -> int:
     return int((value * Decimal("100")).to_integral_value(rounding=ROUND_HALF_UP))
 
 
+def _numeric_to_price_minor(price_val: int | float | Decimal) -> int:
+    try:
+        val = Decimal(str(price_val))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError(f"Невозможно преобразовать цену {price_val} в Decimal: {exc}") from exc
+    if not val.is_finite() or val < 0:
+        raise ValueError(f"Некорректное числовое значение цены: {price_val}")
+    return decimal_to_minor(val)
+
+
 def to_price_minor(price_val: object, expected_currency: str | None = None) -> int:
     """Convert a price value (number or formatted currency string) into fixed-point minor units (`scale=2`)."""
     if price_val is None:
@@ -131,13 +141,7 @@ def to_price_minor(price_val: object, expected_currency: str | None = None) -> i
     if isinstance(price_val, bool):
         raise ValueError("Цена не может быть boolean")
     if isinstance(price_val, (int, float, Decimal)):
-        try:
-            val = Decimal(str(price_val))
-        except (InvalidOperation, TypeError, ValueError) as exc:
-            raise ValueError(f"Невозможно преобразовать цену {price_val} в Decimal: {exc}") from exc
-        if not val.is_finite() or val < 0:
-            raise ValueError(f"Некорректное числовое значение цены: {price_val}")
-        return decimal_to_minor(val)
+        return _numeric_to_price_minor(price_val)
 
     cleaned, detected_currency = _parse_price_token_and_currency(str(price_val))
     if not cleaned:
@@ -154,8 +158,7 @@ def to_price_minor(price_val: object, expected_currency: str | None = None) -> i
         raise ValueError(f"Некорректная цена: {price_val}")
 
     try:
-        val = Decimal(cleaned)
-        return decimal_to_minor(val)
+        return decimal_to_minor(Decimal(cleaned))
     except (InvalidOperation, TypeError, ValueError) as exc:
         raise ValueError(f"Невозможно преобразовать цену {price_val} в Decimal: {exc}") from exc
 

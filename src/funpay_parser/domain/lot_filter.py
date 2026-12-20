@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from decimal import Decimal, InvalidOperation, ROUND_CEILING
 import re
+from collections.abc import Mapping, Sequence
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 
 from funpay_parser.domain.models import (
     CategoryData,
@@ -122,11 +122,9 @@ def _group_lots_by_category(
     return grouped_lots
 
 
-def _filter_category_lots(
-    cat_name: str,
+def _extract_price_signals(
     cat_reviews: tuple[ParsedReview, ...],
-    cat_lots: Sequence[ParsedLot],
-) -> CategoryData:
+) -> tuple[set[tuple[Decimal, Decimal]], set[Decimal]]:
     intervals: set[tuple[Decimal, Decimal]] = set()
     exact_targets: set[Decimal] = set()
     for rev in cat_reviews:
@@ -138,7 +136,26 @@ def _filter_category_lots(
             intervals.add(iv)
         else:
             exact_targets.add(price_dec.normalize())
+    return intervals, exact_targets
 
+
+def _resolve_filter_status(
+    intervals: set[tuple[Decimal, Decimal]],
+    exact_targets: set[Decimal],
+) -> LotFilterStatus:
+    if intervals and exact_targets:
+        return LotFilterStatus.FILTERED_MIXED
+    if intervals:
+        return LotFilterStatus.FILTERED_BUCKETS
+    return LotFilterStatus.FILTERED_EXACT
+
+
+def _filter_category_lots(
+    cat_name: str,
+    cat_reviews: tuple[ParsedReview, ...],
+    cat_lots: Sequence[ParsedLot],
+) -> CategoryData:
+    intervals, exact_targets = _extract_price_signals(cat_reviews)
     if not intervals and not exact_targets:
         return CategoryData(
             name=cat_name,
@@ -165,18 +182,11 @@ def _filter_category_lots(
         if matched:
             filtered_lots.append(lot)
 
-    if intervals and exact_targets:
-        status = LotFilterStatus.FILTERED_MIXED
-    elif intervals:
-        status = LotFilterStatus.FILTERED_BUCKETS
-    else:
-        status = LotFilterStatus.FILTERED_EXACT
-
     return CategoryData(
         name=cat_name,
         reviews=cat_reviews,
         candidate_lots=tuple(filtered_lots),
-        lot_filter_status=status,
+        lot_filter_status=_resolve_filter_status(intervals, exact_targets),
     )
 
 
