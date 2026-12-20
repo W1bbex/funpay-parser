@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from importlib.resources import files
-from pathlib import Path
 import re
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from importlib.resources import files
+from pathlib import Path
 
 from funpay_parser.config import Settings
 from funpay_parser.domain.time_utils import snapshot_time_key
@@ -24,85 +24,49 @@ _ADD_NULLABLE_COLUMN = re.compile(
 )
 
 
+def _scan_quoted(sql_script: str, start: int, quote: str) -> int:
+    n = len(sql_script)
+    i = start + 1
+    while i < n:
+        if sql_script[i] == quote:
+            if i + 1 < n and sql_script[i + 1] == quote:
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    return n
+
+
+def _scan_non_code_span(sql_script: str, start: int) -> int | None:
+    """If a comment or quoted token starts at `start`, return its end index."""
+    n = len(sql_script)
+    ch = sql_script[start]
+    nxt = sql_script[start + 1] if start + 1 < n else ""
+    if ch == "-" and nxt == "-":
+        end = sql_script.find("\n", start + 2)
+        return n if end == -1 else end + 1
+    if ch == "/" and nxt == "*":
+        end = sql_script.find("*/", start + 2)
+        return n if end == -1 else end + 2
+    if ch in ("'", '"'):
+        return _scan_quoted(sql_script, start, ch)
+    return None
+
+
 def _split_sql_statements(sql_script: str) -> list[str]:
     statements: list[str] = []
     buffer: list[str] = []
-    in_single = False
-    in_double = False
-    in_line_comment = False
-    in_block_comment = False
     i = 0
     n = len(sql_script)
 
     while i < n:
+        span_end = _scan_non_code_span(sql_script, i)
+        if span_end is not None:
+            buffer.append(sql_script[i:span_end])
+            i = span_end
+            continue
+
         ch = sql_script[i]
-        nxt = sql_script[i + 1] if i + 1 < n else ""
-
-        if in_line_comment:
-            buffer.append(ch)
-            if ch == "\n":
-                in_line_comment = False
-            i += 1
-            continue
-
-        if in_block_comment:
-            buffer.append(ch)
-            if ch == "*" and nxt == "/":
-                buffer.append(nxt)
-                in_block_comment = False
-                i += 2
-                continue
-            i += 1
-            continue
-
-        if in_single:
-            buffer.append(ch)
-            if ch == "'" and nxt == "'":
-                buffer.append(nxt)
-                i += 2
-                continue
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-
-        if in_double:
-            buffer.append(ch)
-            if ch == '"' and nxt == '"':
-                buffer.append(nxt)
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-
-        if ch == "-" and nxt == "-":
-            buffer.append(ch)
-            buffer.append(nxt)
-            in_line_comment = True
-            i += 2
-            continue
-
-        if ch == "/" and nxt == "*":
-            buffer.append(ch)
-            buffer.append(nxt)
-            in_block_comment = True
-            i += 2
-            continue
-
-        if ch == "'":
-            in_single = True
-            buffer.append(ch)
-            i += 1
-            continue
-
-        if ch == '"':
-            in_double = True
-            buffer.append(ch)
-            i += 1
-            continue
-
         buffer.append(ch)
         if ch == ";":
             candidate = "".join(buffer).strip()

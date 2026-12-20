@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import math
 import sqlite3
+from dataclasses import dataclass
 
 from funpay_parser.domain.time_utils import snapshot_time_key
 
@@ -203,6 +203,52 @@ def compute_seller_projection_state(
     )
 
 
+def _desired_lot_active(
+    lot_id: int,
+    lot_snaps: list[_SnapshotInfo],
+    *,
+    auth_profile: _SnapshotInfo | None,
+    auth_profile_lot_ids: set[int],
+    manual_anchor_key: str | None,
+    pre_existing_lots: dict[int, int],
+) -> int | None:
+    if manual_anchor_key is not None:
+        max_seen_time = max((s.time_k for s in lot_snaps), default="")
+        if not max_seen_time or max_seen_time <= manual_anchor_key:
+            return pre_existing_lots.get(lot_id, 0)
+
+    if not lot_snaps:
+        return 0 if auth_profile is not None else None
+
+    max_active_scrape_time = max(
+        (
+            s.time_k
+            for s in lot_snaps
+            if s.source_type in _SCRAPE_SOURCES and lot_id not in s.disabled_lot_ids
+        ),
+        default="",
+    )
+    latest_disabled_check = max(
+        (
+            s
+            for s in lot_snaps
+            if (s.source_type == "profile" and s.is_complete) or s.source_type in _SCRAPE_SOURCES
+        ),
+        key=lambda s: (s.time_k, s.id),
+        default=None,
+    )
+
+    if (
+        auth_profile is not None
+        and lot_id not in auth_profile_lot_ids
+        and not (max_active_scrape_time and max_active_scrape_time > auth_profile.time_k)
+    ):
+        return 0
+    if latest_disabled_check is not None and lot_id in latest_disabled_check.disabled_lot_ids:
+        return 0
+    return 1
+
+
 def recompute_seller_lots_active(
     cursor: sqlite3.Cursor,
     seller_id: int,
@@ -225,10 +271,9 @@ def recompute_seller_lots_active(
     ).fetchall()
     lot_snaps_map: dict[int, list[_SnapshotInfo]] = {}
     for row in obs_rows:
-        lot_id_val = int(row[0])
         snap = snapshots.get(int(row[1]))
         if snap is not None:
-            lot_snaps_map.setdefault(lot_id_val, []).append(snap)
+            lot_snaps_map.setdefault(int(row[0]), []).append(snap)
 
     profile_snaps = [s for s in snapshots.values() if s.source_type == "profile" and s.is_complete]
     auth_profile = max(
@@ -236,65 +281,29 @@ def recompute_seller_lots_active(
         key=lambda s: (s.time_k, s.id),
         default=None,
     )
-    auth_profile_lot_ids: set[int] = set()
-    if auth_profile is not None:
-        auth_profile_lot_ids = {
+    auth_profile_lot_ids = (
+        {
             lot_id
             for lot_id, snaps in lot_snaps_map.items()
             if any(s.id == auth_profile.id for s in snaps)
         }
+        if auth_profile is not None
+        else set()
+    )
 
     updates: list[tuple[int, int]] = []
     for row in all_lot_rows:
         lot_id = int(row[0])
         current_active = int(row[1])
-        lot_snaps = lot_snaps_map.get(lot_id, [])
-
-        if manual_anchor_key is not None:
-            max_seen_time = max((s.time_k for s in lot_snaps), default="")
-            if not max_seen_time or max_seen_time <= manual_anchor_key:
-                desired = pre_existing_lots.get(lot_id, 0)
-                if desired != current_active:
-                    updates.append((desired, lot_id))
-                continue
-
-        if not lot_snaps:
-            if auth_profile is not None and current_active != 0:
-                updates.append((0, lot_id))
-            continue
-
-        max_active_scrape_time = max(
-            (
-                s.time_k
-                for s in lot_snaps
-                if s.source_type in _SCRAPE_SOURCES and lot_id not in s.disabled_lot_ids
-            ),
-            default="",
+        desired = _desired_lot_active(
+            lot_id,
+            lot_snaps_map.get(lot_id, []),
+            auth_profile=auth_profile,
+            auth_profile_lot_ids=auth_profile_lot_ids,
+            manual_anchor_key=manual_anchor_key,
+            pre_existing_lots=pre_existing_lots,
         )
-        latest_disabled_check = max(
-            (
-                s
-                for s in lot_snaps
-                if (s.source_type == "profile" and s.is_complete) or s.source_type in _SCRAPE_SOURCES
-            ),
-            key=lambda s: (s.time_k, s.id),
-            default=None,
-        )
-
-        desired = 1
-        if (
-            auth_profile is not None
-            and lot_id not in auth_profile_lot_ids
-            and not (max_active_scrape_time and max_active_scrape_time > auth_profile.time_k)
-        ):
-            desired = 0
-        elif (
-            latest_disabled_check is not None
-            and lot_id in latest_disabled_check.disabled_lot_ids
-        ):
-            desired = 0
-
-        if desired != current_active:
+        if desired is not None and desired != current_active:
             updates.append((desired, lot_id))
 
     if updates:
