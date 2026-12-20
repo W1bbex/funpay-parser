@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Coroutine, Sequence
 import math
 import sys
+from collections.abc import Coroutine, Sequence
 from typing import TypeVar
 
 from rich.console import Console
@@ -113,34 +113,38 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _validate_scrape_args(args: argparse.Namespace, raw_sellers: list[str], out: Console) -> bool:
+    conflicts = (
+        (bool(raw_sellers) and bool(args.rmthub), "--seller нельзя использовать вместе с --rmthub."),
+        (bool(raw_sellers) and args.retry_run is not None, "--seller нельзя использовать вместе с --retry-run."),
+        (bool(raw_sellers) and args.target is not None, "--seller нельзя использовать вместе с --target."),
+        (args.retry_run is not None and args.target is not None, "--retry-run нельзя использовать вместе с --target."),
+    )
+    for bad, msg in conflicts:
+        if bad:
+            out.print(f"[red]Конфликт флагов: {msg}[/red]")
+            return False
+
+    bounds = (
+        (
+            args.max_age_hours is not None and (not math.isfinite(args.max_age_hours) or args.max_age_hours < 0),
+            "--max-age-hours должен быть конечным числом >= 0.",
+        ),
+        (args.concurrency is not None and args.concurrency < 1, "--concurrency должен быть >= 1."),
+        (args.max_reviews is not None and args.max_reviews < 1, "--max-reviews должен быть >= 1."),
+        (args.target is not None and args.target < 1, "--target должен быть >= 1."),
+        (args.retry_run is not None and args.retry_run < 1, "--retry-run должен быть >= 1."),
+    )
+    for bad, msg in bounds:
+        if bad:
+            out.print(f"[red]{msg}[/red]")
+            return False
+    return True
+
+
 def _handle_scrape(args: argparse.Namespace, services: AppServices, out: Console) -> int:
     raw_sellers: list[str] = list(args.seller or [])
-    if raw_sellers and args.rmthub:
-        out.print("[red]Конфликт флагов: --seller нельзя использовать вместе с --rmthub.[/red]")
-        return 1
-    if raw_sellers and args.retry_run is not None:
-        out.print("[red]Конфликт флагов: --seller нельзя использовать вместе с --retry-run.[/red]")
-        return 1
-    if raw_sellers and args.target is not None:
-        out.print("[red]Конфликт флагов: --seller нельзя использовать вместе с --target.[/red]")
-        return 1
-    if args.retry_run is not None and args.target is not None:
-        out.print("[red]Конфликт флагов: --retry-run нельзя использовать вместе с --target.[/red]")
-        return 1
-    if args.max_age_hours is not None and (not math.isfinite(args.max_age_hours) or args.max_age_hours < 0):
-        out.print("[red]--max-age-hours должен быть конечным числом >= 0.[/red]")
-        return 1
-    if args.concurrency is not None and args.concurrency < 1:
-        out.print("[red]--concurrency должен быть >= 1.[/red]")
-        return 1
-    if args.max_reviews is not None and args.max_reviews < 1:
-        out.print("[red]--max-reviews должен быть >= 1.[/red]")
-        return 1
-    if args.target is not None and args.target < 1:
-        out.print("[red]--target должен быть >= 1.[/red]")
-        return 1
-    if args.retry_run is not None and args.retry_run < 1:
-        out.print("[red]--retry-run должен быть >= 1.[/red]")
+    if not _validate_scrape_args(args, raw_sellers, out):
         return 1
 
     max_age_seconds = args.max_age_hours * 3600.0 if args.max_age_hours is not None else None
@@ -317,6 +321,52 @@ def _handle_proxies(args: argparse.Namespace, services: AppServices, out: Consol
     return 0
 
 
+def _handle_init_db(_args: argparse.Namespace, services: AppServices, out: Console) -> int:
+    applied = services.init_database()
+    out.print(
+        f"[green]База данных инициализирована:[/green] {escape(str(services.settings.db_path))} "
+        f"(применено миграций: {len(applied)})"
+    )
+    return 0
+
+
+def _handle_import_orders(args: argparse.Namespace, services: AppServices, out: Console) -> int:
+    res = services.import_service.import_own_orders_file(
+        args.file,
+        allow_partial=bool(args.allow_partial),
+    )
+    out.print(f"[green]Импортировано заказов: {res.accepted}[/green]")
+    if res.errors:
+        out.print(f"[yellow]Отклонено строк: {len(res.errors)}[/yellow]")
+        for err in res.errors[:10]:
+            out.print(f"  • {escape(err)}")
+    return 1 if (res.errors and res.accepted == 0) else 0
+
+
+def _handle_import_profile(args: argparse.Namespace, services: AppServices, out: Console) -> int:
+    prof_res = services.import_service.import_profile_html_file(
+        args.file,
+        observed_at=args.observed_at,
+    )
+    out.print(
+        f"[green]Профиль #{prof_res.seller_id} импортирован[/green] "
+        f"(снимок #{prof_res.snapshot_id}, лотов: {prof_res.lots_count})"
+    )
+    return 0
+
+
+_COMMAND_HANDLERS = {
+    "init-db": _handle_init_db,
+    "scrape": _handle_scrape,
+    "seller": _handle_seller,
+    "market": _handle_market,
+    "import-orders": _handle_import_orders,
+    "import-profile": _handle_import_profile,
+    "export": _handle_export,
+    "proxies": _handle_proxies,
+}
+
+
 def run_cli(
     argv: Sequence[str] | None = None,
     *,
@@ -338,50 +388,15 @@ def run_cli(
         run_main_menu(active_services)
         return 0
 
+    handler = _COMMAND_HANDLERS.get(command)
+    if handler is None:
+        return 0
+
     try:
-        if command == "init-db":
-            applied = active_services.init_database()
-            out.print(
-                f"[green]База данных инициализирована:[/green] {escape(str(active_services.settings.db_path))} "
-                f"(применено миграций: {len(applied)})"
-            )
-            return 0
-        if command == "scrape":
-            return _handle_scrape(args, active_services, out)
-        if command == "seller":
-            return _handle_seller(args, active_services, out)
-        if command == "market":
-            return _handle_market(args, active_services, out)
-        if command == "import-orders":
-            res = active_services.import_service.import_own_orders_file(
-                args.file,
-                allow_partial=bool(args.allow_partial),
-            )
-            out.print(f"[green]Импортировано заказов: {res.accepted}[/green]")
-            if res.errors:
-                out.print(f"[yellow]Отклонено строк: {len(res.errors)}[/yellow]")
-                for err in res.errors[:10]:
-                    out.print(f"  • {escape(err)}")
-            return 1 if (res.errors and res.accepted == 0) else 0
-        if command == "import-profile":
-            prof_res = active_services.import_service.import_profile_html_file(
-                args.file,
-                observed_at=args.observed_at,
-            )
-            out.print(
-                f"[green]Профиль #{prof_res.seller_id} импортирован[/green] "
-                f"(снимок #{prof_res.snapshot_id}, лотов: {prof_res.lots_count})"
-            )
-            return 0
-        if command == "export":
-            return _handle_export(args, active_services, out)
-        if command == "proxies":
-            return _handle_proxies(args, active_services, out)
+        return handler(args, active_services, out)
     except Exception as exc:
         out.print(f"[red]Ошибка выполнения ({escape(command)}): {escape(str(exc))}[/red]")
         return 1
-
-    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> None:

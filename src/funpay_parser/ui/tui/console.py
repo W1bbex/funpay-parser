@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
 import sys
 import threading
+from collections.abc import Sequence
 from typing import TextIO, TypeVar
 
 from rich.console import Console
@@ -58,8 +58,89 @@ def configure_windows_console() -> None:
                 mode = wintypes.DWORD()
                 if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
                     kernel32.SetConsoleMode(handle, wintypes.DWORD(mode.value | 0x0004))
-    except Exception:
+    except (OSError, AttributeError, ValueError):
         pass
+
+
+def _resolve_stream_fd(in_stream: TextIO) -> int:
+    try:
+        return in_stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return -1
+
+
+def _resolve_future_line(fut: asyncio.Future[str], line: str) -> None:
+    if fut.done():
+        return
+    if line == "":
+        fut.set_exception(EOFError())
+    else:
+        fut.set_result(line.rstrip("\r\n"))
+
+
+def _resolve_future_error(fut: asyncio.Future[str], exc: BaseException) -> None:
+    if not fut.done():
+        fut.set_exception(exc)
+
+
+def _schedule_on_loop(loop: asyncio.AbstractEventLoop, fn: object, *args: object) -> None:
+    try:
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(fn, *args)  # type: ignore[arg-type]
+    except RuntimeError:
+        pass
+
+
+async def _try_unix_reader_input(
+    loop: asyncio.AbstractEventLoop,
+    in_stream: TextIO,
+) -> tuple[bool, str]:
+    fd = _resolve_stream_fd(in_stream)
+    if fd < 0:
+        return False, ""
+
+    fut: asyncio.Future[str] = loop.create_future()
+
+    def _on_readable() -> None:
+        if fut.done():
+            return
+        try:
+            line = in_stream.readline()
+        except BaseException as exc:
+            fut.set_exception(exc)
+            return
+        _resolve_future_line(fut, line)
+
+    try:
+        loop.add_reader(fd, _on_readable)
+    except (NotImplementedError, OSError, ValueError):
+        return False, ""
+
+    try:
+        return True, await fut
+    finally:
+        try:
+            loop.remove_reader(fd)
+        except (NotImplementedError, OSError, ValueError):
+            pass
+
+
+async def _threaded_readline_input(
+    loop: asyncio.AbstractEventLoop,
+    in_stream: TextIO,
+) -> str:
+    fut_fallback: asyncio.Future[str] = loop.create_future()
+
+    def _read_line_worker() -> None:
+        try:
+            line = in_stream.readline()
+        except BaseException as exc:
+            _schedule_on_loop(loop, _resolve_future_error, fut_fallback, exc)
+            return
+        _schedule_on_loop(loop, _resolve_future_line, fut_fallback, line)
+
+    threading.Thread(target=_read_line_worker, daemon=True, name="tui-async-input").start()
+    return await fut_fallback
 
 
 async def async_input(prompt_text: str = "", *, stream: TextIO | None = None) -> str:
@@ -72,73 +153,11 @@ async def async_input(prompt_text: str = "", *, stream: TextIO | None = None) ->
     loop = asyncio.get_running_loop()
 
     if sys.platform != "win32":
-        try:
-            fd = in_stream.fileno()
-        except (AttributeError, OSError, ValueError):
-            fd = -1
+        handled, value = await _try_unix_reader_input(loop, in_stream)
+        if handled:
+            return value
 
-        if fd >= 0:
-            fut: asyncio.Future[str] = loop.create_future()
-
-            def _on_readable() -> None:
-                if fut.done():
-                    return
-                try:
-                    line = in_stream.readline()
-                except BaseException as exc:
-                    fut.set_exception(exc)
-                    return
-                if line == "":
-                    fut.set_exception(EOFError())
-                else:
-                    fut.set_result(line.rstrip("\r\n"))
-
-            try:
-                loop.add_reader(fd, _on_readable)
-            except (NotImplementedError, OSError, ValueError):
-                pass
-            else:
-                try:
-                    return await fut
-                finally:
-                    try:
-                        loop.remove_reader(fd)
-                    except (NotImplementedError, OSError, ValueError):
-                        pass
-
-    fut_fallback: asyncio.Future[str] = loop.create_future()
-
-    def _read_line_worker() -> None:
-        try:
-            line = in_stream.readline()
-        except BaseException as exc:
-            def _fail(e: BaseException = exc) -> None:
-                if not fut_fallback.done():
-                    fut_fallback.set_exception(e)
-
-            try:
-                if not loop.is_closed():
-                    loop.call_soon_threadsafe(_fail)
-            except RuntimeError:
-                pass
-            return
-
-        def _complete() -> None:
-            if fut_fallback.done():
-                return
-            if line == "":
-                fut_fallback.set_exception(EOFError())
-            else:
-                fut_fallback.set_result(line.rstrip("\r\n"))
-
-        try:
-            if not loop.is_closed():
-                loop.call_soon_threadsafe(_complete)
-        except RuntimeError:
-            pass
-
-    threading.Thread(target=_read_line_worker, daemon=True, name="tui-async-input").start()
-    return await fut_fallback
+    return await _threaded_readline_input(loop, in_stream)
 
 
 async def _drive_rich_prompt(
