@@ -6,8 +6,8 @@ import csv
 import io
 import json
 import os
-from pathlib import Path
 import secrets
+from pathlib import Path
 
 from funpay_parser.domain.money import minor_to_major
 from funpay_parser.storage.repositories import AnalyticsQueries

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import sys
+from pathlib import Path
 
 
 def test_packaged_install_initializes_db_in_os_user_data_dir(tmp_path: Path) -> None:

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-import re
 from urllib.parse import parse_qs, urlparse
 
 from bs4 import BeautifulSoup

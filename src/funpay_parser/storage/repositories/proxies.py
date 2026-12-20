@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from datetime import datetime
 import math
 import sqlite3
+from collections.abc import Sequence
+from datetime import datetime
 
 from funpay_parser.domain.models import ProxyHealthRecord, ProxyScope
 from funpay_parser.domain.time_utils import ensure_utc, parse_snapshot_time, utc_now

@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass
 import gzip
 import hashlib
 import os
-from pathlib import Path
 import re
 import secrets
 import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 
 from funpay_parser.storage.locks import interprocess_file_lock
 

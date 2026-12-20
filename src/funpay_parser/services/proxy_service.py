@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Callable, Sequence
 from datetime import datetime
-import math
 from pathlib import Path
 
 from funpay_parser.collectors.protocols import ProxyRanker

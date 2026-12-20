@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import math
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 from typing import TextIO
 
 from rich.console import Console

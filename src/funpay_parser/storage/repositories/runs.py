@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-import sqlite3
 
 from funpay_parser.domain.models import (
     FailedPage,

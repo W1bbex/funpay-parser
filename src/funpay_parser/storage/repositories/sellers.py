@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 import math
+from datetime import datetime
 
 from funpay_parser.domain.models import (
     ParsedLot,

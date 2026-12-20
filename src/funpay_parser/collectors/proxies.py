@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import time
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-import re
-import time
 from typing import Any, Literal, Protocol
 
 from curl_cffi import requests as curl_requests

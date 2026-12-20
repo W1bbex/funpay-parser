@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
 import math
 import random
 import re
 import time
+from collections.abc import Awaitable, Callable, Sequence
 
 from bs4 import BeautifulSoup
 
