@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +17,7 @@ from funpay_parser.collectors.proxies import (
     get_browser_for_proxy,
     get_sec_ch_ua,
     get_user_agent_for_browser,
+    load_proxies_file,
     normalize_proxy,
     parse_proxies_text,
 )
@@ -114,3 +116,50 @@ def test_curl_proxy_ranker_validates_concurrency() -> None:
     ranker = CurlProxyRanker()
     with pytest.raises(ValueError, match="max_concurrency"):
         asyncio.run(ranker.rank_proxies(["http://1.2.3.4:8080"], max_concurrency=0))
+
+
+def test_load_proxies_file_and_sec_ch_ua_variants(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.txt"
+    assert load_proxies_file(missing) == []
+
+    empty = tmp_path / "empty.txt"
+    empty.write_text("", encoding="utf-8")
+    assert load_proxies_file(empty) == []
+
+    valid = tmp_path / "proxies.txt"
+    valid.write_text("# header\n1.2.3.4:8080\n5.6.7.8:9000:u:p\n", encoding="utf-8-sig")
+    assert load_proxies_file(valid) == ["http://1.2.3.4:8080", "socks5://u:p@5.6.7.8:9000"]
+
+    assert get_browser_for_proxy(None) == "chrome120"
+    assert "Chromium" in get_sec_ch_ua(browser="chrome124")
+    assert "Microsoft Edge" in get_sec_ch_ua(user_agent="Mozilla/5.0 Edg/122.0")
+    assert 'v="199"' in get_sec_ch_ua(user_agent="Mozilla/5.0 Chrome/199.0")
+    assert get_sec_ch_ua()
+
+
+def test_curl_proxy_ranker_empty_non_200_and_cancel() -> None:
+    behavior: dict[str, object] = {
+        "http://10.0.0.9:8080": (0.0, 503),
+        "http://10.0.0.10:8080": (5.0, 200),
+    }
+
+    @asynccontextmanager
+    async def _factory(*, proxy: str | None, impersonate: str, timeout_s: float) -> AsyncIterator[AsyncHttpClient]:
+        yield _FakeClient(proxy, behavior)
+
+    ranker = CurlProxyRanker(session_factory=_factory)
+    assert asyncio.run(ranker.rank_proxies([])) == []
+
+    non_200 = asyncio.run(ranker.ping_proxy("http://10.0.0.9:8080", timeout_s=1.0))
+    assert non_200.succeeded is False
+    assert non_200.error_text == "HTTP 503"
+    assert non_200.latency_ms is None
+
+    async def _cancel_rank() -> None:
+        task = asyncio.create_task(ranker.rank_proxies(["http://10.0.0.10:8080"], timeout_s=5.0))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_cancel_rank())
