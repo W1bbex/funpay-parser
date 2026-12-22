@@ -102,6 +102,33 @@ def _resolve_path_setting(
     return (base_dir / expanded).resolve()
 
 
+def _resolve_optional_path(
+    key: str,
+    *,
+    env: Mapping[str, str],
+    dotenv_values_map: Mapping[str, str | None],
+    resolved_cwd: Path,
+    dotenv_dir: Path | None,
+) -> Path | None:
+    raw, source = _read_setting(key, env=env, dotenv_values_map=dotenv_values_map)
+    if raw is None or source is None:
+        return None
+    return _resolve_path_setting(raw, source=source, resolved_cwd=resolved_cwd, dotenv_dir=dotenv_dir)
+
+
+def _resolve_default_db_path(data_dir: Path) -> Path:
+    default_db = (data_dir / "funpay_parser.sqlite3").resolve()
+    legacy_db = (data_dir / "analytics.sqlite3").resolve()
+    if not default_db.exists() and legacy_db.exists():
+        logging.getLogger(__name__).warning(
+            "Using legacy SQLite database %s because %s does not exist.",
+            legacy_db,
+            default_db,
+        )
+        return legacy_db
+    return default_db
+
+
 def _parse_positive_int(raw_value: str, *, key: str) -> int:
     try:
         parsed = int(raw_value)
@@ -170,49 +197,20 @@ class Settings:
         )
         dotenv_dir = resolved_dotenv.parent if resolved_dotenv is not None else None
 
-        data_dir_raw, data_dir_src = _read_setting(
-            "FUNPAY_DATA_DIR", env=active_env, dotenv_values_map=dotenv_values_map
-        )
-        if data_dir_raw is not None and data_dir_src is not None:
-            data_dir = _resolve_path_setting(
-                data_dir_raw, source=data_dir_src, resolved_cwd=resolved_cwd, dotenv_dir=dotenv_dir
+        def _path(key: str) -> Path | None:
+            return _resolve_optional_path(
+                key, env=active_env, dotenv_values_map=dotenv_values_map,
+                resolved_cwd=resolved_cwd, dotenv_dir=dotenv_dir,
             )
-        elif repo_root is not None:
-            data_dir = (repo_root / "data").resolve()
-        else:
-            data_dir = _default_user_data_dir(env=active_env, platform=platform, home=home).resolve()
 
-        db_path_raw, db_path_src = _read_setting(
-            "FUNPAY_DB_PATH", env=active_env, dotenv_values_map=dotenv_values_map
+        data_dir = (
+            _path("FUNPAY_DATA_DIR")
+            or ((repo_root / "data").resolve() if repo_root is not None else None)
+            or _default_user_data_dir(env=active_env, platform=platform, home=home).resolve()
         )
-        if db_path_raw is not None and db_path_src is not None:
-            db_path = _resolve_path_setting(
-                db_path_raw, source=db_path_src, resolved_cwd=resolved_cwd, dotenv_dir=dotenv_dir
-            )
-        else:
-            default_db = (data_dir / "funpay_parser.sqlite3").resolve()
-            legacy_db = (data_dir / "analytics.sqlite3").resolve()
-            if not default_db.exists() and legacy_db.exists():
-                logging.getLogger(__name__).warning(
-                    "Using legacy SQLite database %s because %s does not exist.",
-                    legacy_db,
-                    default_db,
-                )
-                db_path = legacy_db
-            else:
-                db_path = default_db
-
-        proxies_raw, proxies_src = _read_setting(
-            "FUNPAY_PROXIES_FILE", env=active_env, dotenv_values_map=dotenv_values_map
-        )
-        if proxies_raw is not None and proxies_src is not None:
-            proxies_file = _resolve_path_setting(
-                proxies_raw, source=proxies_src, resolved_cwd=resolved_cwd, dotenv_dir=dotenv_dir
-            )
-        elif repo_root is not None:
-            proxies_file = (repo_root / "proxies.txt").resolve()
-        else:
-            proxies_file = (data_dir / "proxies.txt").resolve()
+        db_path = _path("FUNPAY_DB_PATH") or _resolve_default_db_path(data_dir)
+        default_proxies = (repo_root / "proxies.txt" if repo_root is not None else data_dir / "proxies.txt").resolve()
+        proxies_file = _path("FUNPAY_PROXIES_FILE") or default_proxies
 
         concurrency_raw, _ = _read_setting(
             "FUNPAY_MAX_CONCURRENCY", env=active_env, dotenv_values_map=dotenv_values_map
