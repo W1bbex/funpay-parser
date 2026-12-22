@@ -382,6 +382,41 @@ class FunPayScraper:
             return True, False
         return False, False
 
+    async def _fetch_and_ingest_page(
+        self,
+        client: AsyncHttpClient,
+        *,
+        seller_id: int,
+        actual_user_id: int,
+        cursor_key: str,
+        page: int,
+        headers: dict[str, str],
+        proxy: str | None,
+        collector: ReviewBatchCollector,
+        max_reviews: int | None,
+    ) -> tuple[bool, bool, object]:
+        """Fetch one pagination page and return `(failed, stop, next_cursor_or_truncated)`."""
+        html_text2 = await self._post_reviews_page(
+            client, seller_id=seller_id, actual_user_id=actual_user_id,
+            cursor_key=cursor_key, page=page, headers=headers, proxy=proxy,
+        )
+        if html_text2 is None:
+            return True, True, None
+        next_batch = self._parse_and_verify_batch(
+            html_text2, seller_id=seller_id, actual_user_id=actual_user_id, page=page,
+        )
+        if next_batch is None:
+            return True, True, None
+        added = collector.ingest_batch(next_batch)
+        if collector.currency_mismatch:
+            return True, True, None
+        next_cursor = getattr(next_batch, "next_review_id", None)
+        stop, truncated = self._should_stop_after_batch(
+            seller_id=seller_id, page=page, added=added, next_cursor=next_cursor,
+            collector=collector, max_reviews=max_reviews,
+        )
+        return False, stop, (truncated if stop else next_cursor)
+
     async def _fetch_reviews(
         self,
         *,
@@ -397,12 +432,10 @@ class FunPayScraper:
         collector.ingest_batch(initial_batch)
         if collector.currency_mismatch:
             return None
-
         pagination_truncated = False
         next_id = getattr(initial_batch, "next_review_id", None)
         page = 2
         seen_cursors: set[str] = set()
-
         while next_id:
             cursor_key = str(next_id)
             if cursor_key in seen_cursors:
@@ -412,57 +445,23 @@ class FunPayScraper:
                 pagination_truncated = True
                 break
             seen_cursors.add(cursor_key)
-
             if max_reviews is not None and collector.total_reviews >= max_reviews:
                 collector.limit_truncated = True
                 break
-
-            html_text2 = await self._post_reviews_page(
-                client,
-                seller_id=seller_id,
-                actual_user_id=actual_user_id,
-                cursor_key=cursor_key,
-                page=page,
-                headers=headers,
-                proxy=proxy,
+            failed, stop, result = await self._fetch_and_ingest_page(
+                client, seller_id=seller_id, actual_user_id=actual_user_id, cursor_key=cursor_key,
+                page=page, headers=headers, proxy=proxy, collector=collector, max_reviews=max_reviews,
             )
-            if html_text2 is None:
+            if failed:
                 return None
-
-            next_batch = self._parse_and_verify_batch(
-                html_text2,
-                seller_id=seller_id,
-                actual_user_id=actual_user_id,
-                page=page,
-            )
-            if next_batch is None:
-                return None
-
-            added = collector.ingest_batch(next_batch)
-            if collector.currency_mismatch:
-                return None
-
-            next_cursor = getattr(next_batch, "next_review_id", None)
-            stop, truncated = self._should_stop_after_batch(
-                seller_id=seller_id,
-                page=page,
-                added=added,
-                next_cursor=next_cursor,
-                collector=collector,
-                max_reviews=max_reviews,
-            )
             if stop:
-                pagination_truncated = pagination_truncated or truncated
+                pagination_truncated = pagination_truncated or bool(result)
                 break
-
-            next_id = next_cursor
+            next_id = result
             page += 1
-
         return (
-            collector.categories_reviews,
-            collector.total_reviews,
-            pagination_truncated,
-            collector.limit_truncated,
+            collector.categories_reviews, collector.total_reviews,
+            pagination_truncated, collector.limit_truncated,
         )
 
 
