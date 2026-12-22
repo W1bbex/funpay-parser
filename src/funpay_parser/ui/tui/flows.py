@@ -34,7 +34,7 @@ def _open_proxy_file_windows(proxy_file: Path) -> None:
         return
     try:
         os.startfile(str(proxy_file))
-    except Exception:
+    except OSError:
         subprocess.Popen(["notepad.exe", str(proxy_file)])
 
 
