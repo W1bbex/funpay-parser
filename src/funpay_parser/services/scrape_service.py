@@ -227,29 +227,15 @@ class ScrapeService:
         effective_target = run_record.target_count
 
         with self._executor.acquire_run_lock(run_id):
-            pages_to_retry: list[int] | None = None
-            existing_item_ids: set[int] = set()
-            remaining_cap: int | None = effective_target if effective_target > 0 else None
-
             if retry_run_id is not None:
-                now_ts = ensure_utc(self._now())
-                await asyncio.to_thread(self._runs_repo.mark_run_running, run_id)
-                await asyncio.to_thread(self._runs_repo.requeue_in_progress, run_id, updated_at_utc=now_ts)
-                await asyncio.to_thread(self._runs_repo.requeue_failed_items, run_id, updated_at_utc=now_ts)
-                existing_items = await asyncio.to_thread(self._runs_repo.list_items, run_id)
-                existing_item_ids = {item.seller_id for item in existing_items}
-                if remaining_cap is not None:
-                    remaining_cap = max(0, remaining_cap - len(existing_item_ids))
-                failed_pages = await asyncio.to_thread(self._runs_repo.list_failed_pages, run_id)
-                if failed_pages:
-                    pages_to_retry = [fp.page_number for fp in failed_pages]
-                    should_fetch_rmthub = True
-                elif not existing_items and run_record.source == "rmthub" and run_record.target_count > 0:
-                    should_fetch_rmthub = True
-                else:
-                    should_fetch_rmthub = False
+                should_fetch_rmthub, pages_to_retry, existing_item_ids, remaining_cap = (
+                    await self._prepare_rmthub_retry_plan(run_record, effective_target)
+                )
             else:
                 should_fetch_rmthub = True
+                pages_to_retry = None
+                existing_item_ids = set()
+                remaining_cap = effective_target if effective_target > 0 else None
 
             if should_fetch_rmthub:
                 await self._fetch_and_enqueue_rmthub_queue(
@@ -272,6 +258,27 @@ class ScrapeService:
                 allow_direct_fallback=allow_direct_fallback or not bool(all_proxies),
                 on_progress=on_progress,
             )
+
+    async def _prepare_rmthub_retry_plan(
+        self,
+        run_record: ScrapeRun,
+        effective_target: int,
+    ) -> tuple[bool, list[int] | None, set[int], int | None]:
+        run_id = run_record.run_id
+        now_ts = ensure_utc(self._now())
+        await asyncio.to_thread(self._runs_repo.mark_run_running, run_id)
+        await asyncio.to_thread(self._runs_repo.requeue_in_progress, run_id, updated_at_utc=now_ts)
+        await asyncio.to_thread(self._runs_repo.requeue_failed_items, run_id, updated_at_utc=now_ts)
+        existing_items = await asyncio.to_thread(self._runs_repo.list_items, run_id)
+        existing_item_ids = {item.seller_id for item in existing_items}
+        remaining_cap: int | None = effective_target if effective_target > 0 else None
+        if remaining_cap is not None:
+            remaining_cap = max(0, remaining_cap - len(existing_item_ids))
+        failed_pages = await asyncio.to_thread(self._runs_repo.list_failed_pages, run_id)
+        if failed_pages:
+            return True, [fp.page_number for fp in failed_pages], existing_item_ids, remaining_cap
+        should_fetch = not existing_items and run_record.source == "rmthub" and run_record.target_count > 0
+        return should_fetch, None, existing_item_ids, remaining_cap
 
     def _record_rmt_fetch_result(
         self,
