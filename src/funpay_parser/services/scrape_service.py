@@ -25,6 +25,7 @@ from funpay_parser.domain.models import (
     SnapshotStatus,
 )
 from funpay_parser.domain.time_utils import ensure_utc, utc_now
+from funpay_parser.logging import logger
 from funpay_parser.services._run_executor import RunExecutor, ScrapeProgressEvent
 from funpay_parser.services.proxy_service import ProxyService
 from funpay_parser.storage.db import Database
@@ -307,6 +308,20 @@ class ScrapeService:
             if candidates:
                 self._runs_repo.enqueue_sellers(run_id, candidates, updated_at_utc=checked_at)
 
+    async def _safe_finish_run(self, run_id: int, *, status: ScrapeRunStatus) -> None:
+        finished_at = ensure_utc(self._now())
+        try:
+            await asyncio.shield(
+                asyncio.to_thread(
+                    self._runs_repo.finish_run,
+                    run_id,
+                    status=status,
+                    finished_at_utc=finished_at,
+                )
+            )
+        except Exception as cleanup_exc:
+            logger.error("Failed to finalize scrape run #%s as %s: %s", run_id, status.value, cleanup_exc)
+
     async def _fetch_and_enqueue_rmthub_queue(
         self,
         run_id: int,
@@ -340,18 +355,10 @@ class ScrapeService:
                 allow_direct_fallback=allow_direct_fallback,
             )
         except (asyncio.CancelledError, KeyboardInterrupt):
-            self._runs_repo.finish_run(
-                run_id,
-                status=ScrapeRunStatus.INTERRUPTED,
-                finished_at_utc=ensure_utc(self._now()),
-            )
+            await self._safe_finish_run(run_id, status=ScrapeRunStatus.INTERRUPTED)
             raise
         except Exception:
-            self._runs_repo.finish_run(
-                run_id,
-                status=ScrapeRunStatus.FAILED,
-                finished_at_utc=ensure_utc(self._now()),
-            )
+            await self._safe_finish_run(run_id, status=ScrapeRunStatus.FAILED)
             raise
 
         checked_at = ensure_utc(self._now())

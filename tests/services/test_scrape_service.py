@@ -655,3 +655,139 @@ def test_progress_timeout_is_not_run_contention(tmp_path: Path) -> None:
         asyncio.run(service.run_sellers_scrape([1], on_progress=timeout))
     latest = runs.get_latest_run()
     assert latest is not None and latest.status is ScrapeRunStatus.FAILED
+
+
+def test_rmthub_fetch_errors_and_cancel_offload_finish_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import threading
+
+    t0 = datetime(2026, 12, 16, 19, 0, tzinfo=timezone.utc)
+
+    class _ErrorQueueSource:
+        def __init__(self, exc: BaseException) -> None:
+            self._exc = exc
+
+        async def fetch_top_sellers(
+            self,
+            *,
+            target_count: int | None = None,
+            pages: Sequence[int] | None = None,
+            proxies: Sequence[str] = (),
+            preferred_proxies: Sequence[str] = (),
+            allow_direct_fallback: bool = False,
+        ) -> RmtHubFetchResult:
+            raise self._exc
+
+    async def _run_case(name: str, exc: BaseException, expected_status: ScrapeRunStatus) -> None:
+        service, _, _, runs, _, _, _ = _build_service(
+            tmp_path / name,
+            scraper=_FakeScraper(lambda sid, _: _make_scraped(sid, collected_at=t0)),
+            queue_source=_ErrorQueueSource(exc),  # type: ignore[arg-type]
+            now_fn=lambda: t0,
+        )
+        loop_thread_id = threading.get_ident()
+        finish_threads: list[int] = []
+        orig_finish = runs.finish_run
+
+        def _spy_finish(
+            run_id: int,
+            *,
+            status: ScrapeRunStatus,
+            finished_at_utc: datetime | None = None,
+        ) -> object:
+            finish_threads.append(threading.get_ident())
+            return orig_finish(run_id, status=status, finished_at_utc=finished_at_utc)
+
+        monkeypatch.setattr(runs, "finish_run", _spy_finish)
+        with pytest.raises(type(exc)):
+            await service.run_rmthub_queue_scrape(target_count=1, allow_direct_fallback=True)
+
+        assert finish_threads, "finish_run must be invoked on error/cancel"
+        assert all(tid != loop_thread_id for tid in finish_threads), "finish_run must run off the event loop"
+        latest = runs.get_latest_run()
+        assert latest is not None and latest.status is expected_status
+
+    asyncio.run(_run_case("boom", RuntimeError("rmthub down"), ScrapeRunStatus.FAILED))
+    asyncio.run(_run_case("cancel", asyncio.CancelledError(), ScrapeRunStatus.INTERRUPTED))
+
+    # Cleanup error inside _safe_finish_run is logged without masking the original exception
+    service_c, _, _, runs_c, _, _, _ = _build_service(
+        tmp_path / "cleanup_err",
+        scraper=_FakeScraper(lambda sid, _: _make_scraped(sid, collected_at=t0)),
+        queue_source=_ErrorQueueSource(RuntimeError("primary failure")),  # type: ignore[arg-type]
+        now_fn=lambda: t0,
+    )
+
+    def _broken_finish(
+        run_id: int,
+        *,
+        status: ScrapeRunStatus,
+        finished_at_utc: datetime | None = None,
+    ) -> object:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(runs_c, "finish_run", _broken_finish)
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(RuntimeError, match="primary failure"):
+            asyncio.run(service_c.run_rmthub_queue_scrape(target_count=1, allow_direct_fallback=True))
+    assert any("Failed to finalize scrape run" in rec.message for rec in caplog.records)
+
+
+def test_scrape_service_validation_fail_closed_and_single_seller_none(tmp_path: Path) -> None:
+    t0 = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    service, settings, db, runs, _, proxies_repo, _ = _build_service(
+        tmp_path,
+        scraper=_FakeScraper(lambda sid, _: None),
+        now_fn=lambda: t0,
+    )
+    db.init_schema()
+    settings.proxies_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.proxies_file.write_text("http://10.0.0.1:8080\n", encoding="utf-8")
+
+    # Parameter validation branches
+    with pytest.raises(ValueError, match="seller_id"):
+        asyncio.run(service.scrape_single_seller(0))
+    with pytest.raises(ValueError, match="max_concurrency"):
+        asyncio.run(service.run_sellers_scrape([1], max_concurrency=0))
+    with pytest.raises(ValueError, match="max_reviews"):
+        asyncio.run(service.run_sellers_scrape([1], max_reviews=False))
+    with pytest.raises(ValueError, match="max_snapshot_age_seconds"):
+        asyncio.run(service.run_sellers_scrape([1], max_snapshot_age_seconds=float("nan")))
+    with pytest.raises(ValueError, match="target_count"):
+        asyncio.run(service.run_rmthub_queue_scrape(target_count=0))
+    with pytest.raises(ValueError, match="does not exist"):
+        asyncio.run(service.run_rmthub_queue_scrape(retry_run_id=999))
+    with pytest.raises(ValueError, match="does not exist"):
+        asyncio.run(service.execute_run(999))
+
+    # Empty seller_ids completes cleanly with 0 parsed
+    empty_res = asyncio.run(service.run_sellers_scrape([]))
+    assert empty_res.parsed_count == 0
+
+    # single seller returning None records failure on proxy_health
+    assert asyncio.run(service.scrape_single_seller(777, proxy="http://10.0.0.1:8080")) is None
+    records = proxies_repo.list_healthy(ProxyScope.FUNPAY)
+    assert len(records) == 1
+    assert records[0].fail_count == 1
+    assert records[0].last_error == "Scrape returned None"
+
+    # Ban proxy for both scopes and verify fail-closed errors
+    for scope in (ProxyScope.FUNPAY, ProxyScope.RMTHUB):
+        proxies_repo.upsert_result(
+            proxy_url="http://10.0.0.1:8080",
+            scope=scope,
+            latency_ms=None,
+            succeeded=False,
+            banned=True,
+            checked_at_utc=t0,
+        )
+    with pytest.raises(RuntimeError, match="fail-closed"):
+        asyncio.run(service.scrape_single_seller(777, allow_direct_fallback=False))
+    with pytest.raises(RuntimeError, match="fail-closed"):
+        asyncio.run(service.run_rmthub_queue_scrape(target_count=1, allow_direct_fallback=False))
+    latest = runs.get_latest_run()
+    assert latest is not None and latest.status is ScrapeRunStatus.FAILED
