@@ -172,3 +172,63 @@ def test_raw_lake_save_propagates_permission_error_without_replacing(
         lake.save("profile", payload, extension="html")
 
     assert blob.path.read_bytes() == original_bytes
+
+
+def test_interprocess_file_lock_times_out_in_threads_and_processes(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+    import threading
+
+    lock_file = tmp_path / "locks" / "contended.lock"
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _holder() -> None:
+        with interprocess_file_lock(lock_file, timeout=5.0):
+            entered.set()
+            release.wait(timeout=5.0)
+
+    t = threading.Thread(target=_holder)
+    t.start()
+    try:
+        assert entered.wait(timeout=2.0)
+        with pytest.raises(TimeoutError):
+            with interprocess_file_lock(lock_file, timeout=0.05):
+                pass
+    finally:
+        release.set()
+        t.join(timeout=5.0)
+
+    # Cross-process contention exercises OS file lock timeout path (msvcrt on win32, flock on POSIX)
+    child_code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from funpay_parser.storage.locks import interprocess_file_lock\n"
+        "with interprocess_file_lock(Path(sys.argv[1]), timeout=5.0):\n"
+        "    print('LOCKED', flush=True)\n"
+        "    sys.stdin.readline()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", child_code, str(lock_file)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "LOCKED", (
+            proc.stderr.read() if proc.stderr is not None else "child exited early"
+        )
+        with pytest.raises(TimeoutError):
+            with interprocess_file_lock(lock_file, timeout=0.1, poll_interval=0.02):
+                pass
+    finally:
+        if proc.poll() is None and proc.stdin is not None:
+            try:
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+            except OSError:
+                pass
+        proc.wait(timeout=5.0)

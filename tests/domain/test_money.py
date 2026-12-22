@@ -72,3 +72,17 @@ def test_decimal_rounding_is_independent_of_thread_decimal_context() -> None:
     # Fixed-point scale=2 applies uniformly across all currencies including JPY
     assert to_price_minor("100 ¥", expected_currency="JPY") == 10000
     assert minor_to_major(10000) == 100.0
+
+
+def test_extract_price_and_currency_numeric_and_invalid_bounds() -> None:
+    assert extract_price_and_currency(None) == (0.0, None)
+    assert extract_price_and_currency(-5) == (0.0, None)
+    assert extract_price_and_currency(float("nan")) == (0.0, None)
+    assert extract_price_and_currency(float("inf")) == (0.0, None)
+    assert extract_price_and_currency(Decimal("12.5")) == (12.5, None)
+    assert extract_price_and_currency(10**400) == (0.0, None)
+    assert extract_price_and_currency("100.50 USD") == (100.5, "USD")
+    assert extract_price_and_currency("100 / 0 шт") == (100.0, None)
+    assert extract_price_and_currency("100 / 2") == (0.0, None)
+    assert extract_price_and_currency("   ") == (0.0, None)
+    assert extract_price_and_currency("1.2.3 ₽") == (0.0, None)

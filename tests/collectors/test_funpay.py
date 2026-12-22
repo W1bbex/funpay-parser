@@ -289,3 +289,123 @@ def test_extract_profile_lots_detects_warning_disabled_and_filter_excludes_them(
     )
     assert len(cats) == 1
     assert [lot.lot_id for lot in cats[0].candidate_lots] == [601]
+
+
+def test_funpay_scraper_error_paths_retries_and_pagination_failures() -> None:
+    fixed_now = datetime(2026, 12, 16, 14, 0, tzinfo=timezone.utc)
+
+    # seller_id <= 0 rejected
+    scraper_val = FunPayScraper(sleep_fn=_noop_sleep, now_fn=lambda: fixed_now)
+    empty_client = _FakeFunPayClient(get_handler=lambda url: _FakeHttpResponse(200, ""))
+    with pytest.raises(ValueError, match="seller_id"):
+        asyncio.run(scraper_val.scrape_with_client(empty_client, 0))
+
+    # 404 with raise_not_found=False returns None
+    c_404 = _FakeFunPayClient(get_handler=lambda url: _FakeHttpResponse(404, "not found"))
+    assert asyncio.run(scraper_val.scrape_with_client(c_404, 10, raise_not_found=False)) is None
+
+    # 429 on first attempt retries and succeeds on second attempt
+    attempts = {"get": 0}
+
+    def _get_429_then_ok(_url: str) -> _FakeHttpResponse:
+        attempts["get"] += 1
+        if attempts["get"] == 1:
+            return _FakeHttpResponse(429, "rate limit")
+        return _FakeHttpResponse(200, _profile_html(100, include_lots=False))
+
+    class _OkParser:
+        def __init__(self, _html: str) -> None:
+            pass
+
+        def parse(self) -> _FakeBatch:
+            return _FakeBatch(user_id=100, reviews=[], next_review_id=None)
+
+    scraper_ok = FunPayScraper(reviews_parser_cls=_OkParser, sleep_fn=_noop_sleep, now_fn=lambda: fixed_now)
+    c_retry = _FakeFunPayClient(get_handler=_get_429_then_ok)
+    res_retry = asyncio.run(scraper_ok.scrape_with_client(c_retry, 100))
+    assert res_retry is not None and attempts["get"] == 2
+
+    # Persistent non-404 error exhausts retries -> None
+    c_500 = _FakeFunPayClient(get_handler=lambda url: _FakeHttpResponse(500, "err"))
+    assert asyncio.run(scraper_ok.scrape_with_client(c_500, 100)) is None
+
+    # Initial batch parse error and user_id mismatch -> None
+    class _BoomParser:
+        def __init__(self, _html: str) -> None:
+            pass
+
+        def parse(self) -> _FakeBatch:
+            raise RuntimeError("broken html")
+
+    c_ok = _FakeFunPayClient(get_handler=lambda url: _FakeHttpResponse(200, _profile_html(100, include_lots=False)))
+    assert asyncio.run(FunPayScraper(reviews_parser_cls=_BoomParser, sleep_fn=_noop_sleep).scrape_with_client(c_ok, 100)) is None
+
+    class _MismatchParser:
+        def __init__(self, _html: str) -> None:
+            pass
+
+        def parse(self) -> _FakeBatch:
+            return _FakeBatch(user_id=999, reviews=[], next_review_id=None)
+
+    assert asyncio.run(FunPayScraper(reviews_parser_cls=_MismatchParser, sleep_fn=_noop_sleep).scrape_with_client(c_ok, 100)) is None
+
+    # Pagination 404, 429->exhaust, parse error, empty page -> PARTIAL
+    class _PagedParser:
+        def __init__(self, html: str) -> None:
+            self._html = html
+
+        def parse(self) -> _FakeBatch:
+            if "BAD_PARSE" in self._html:
+                raise RuntimeError("bad page")
+            if "WRONG_UID" in self._html:
+                return _FakeBatch(user_id=999, reviews=[], next_review_id=None)
+            if "EMPTY_NEXT" in self._html:
+                return _FakeBatch(user_id=100, reviews=[], next_review_id="NEXT2")
+            return _FakeBatch(
+                user_id=100,
+                reviews=[_FakeParsedReview("Steam", _FakeOrderTotal("100 ₽"), 5, "ok", "today", order_id="o1")],
+                next_review_id="CUR1",
+            )
+
+    scraper_paged = FunPayScraper(reviews_parser_cls=_PagedParser, sleep_fn=_noop_sleep, now_fn=lambda: fixed_now)
+
+    c_post_404 = _FakeFunPayClient(
+        get_handler=lambda url: _FakeHttpResponse(200, _profile_html(100, include_lots=False)),
+        post_handler=lambda url, data: _FakeHttpResponse(404, "missing"),
+    )
+    assert asyncio.run(scraper_paged.scrape_with_client(c_post_404, 100)) is None
+
+    c_post_429 = _FakeFunPayClient(
+        get_handler=lambda url: _FakeHttpResponse(200, _profile_html(100, include_lots=False)),
+        post_handler=lambda url, data: _FakeHttpResponse(429, "limit"),
+    )
+    assert asyncio.run(scraper_paged.scrape_with_client(c_post_429, 100)) is None
+
+    c_post_bad = _FakeFunPayClient(
+        get_handler=lambda url: _FakeHttpResponse(200, _profile_html(100, include_lots=False)),
+        post_handler=lambda url, data: _FakeHttpResponse(200, "BAD_PARSE"),
+    )
+    assert asyncio.run(scraper_paged.scrape_with_client(c_post_bad, 100)) is None
+
+    c_post_wrong_uid = _FakeFunPayClient(
+        get_handler=lambda url: _FakeHttpResponse(200, _profile_html(100, include_lots=False)),
+        post_handler=lambda url, data: _FakeHttpResponse(200, "WRONG_UID"),
+    )
+    assert asyncio.run(scraper_paged.scrape_with_client(c_post_wrong_uid, 100)) is None
+
+    c_post_empty = _FakeFunPayClient(
+        get_handler=lambda url: _FakeHttpResponse(200, _profile_html(100, include_lots=False)),
+        post_handler=lambda url, data: _FakeHttpResponse(200, "EMPTY_NEXT"),
+    )
+    empty_res = asyncio.run(scraper_paged.scrape_with_client(c_post_empty, 100))
+    assert empty_res is not None and empty_res.status is SnapshotStatus.PARTIAL
+
+    # TLS error on pagination returns None
+    def _post_tls(_url: str, _data: dict[str, str]) -> _FakeHttpResponse:
+        raise RuntimeError("curl: (35) SSL connect error")
+
+    c_post_tls = _FakeFunPayClient(
+        get_handler=lambda url: _FakeHttpResponse(200, _profile_html(100, include_lots=False)),
+        post_handler=_post_tls,
+    )
+    assert asyncio.run(scraper_paged.scrape_with_client(c_post_tls, 100)) is None
