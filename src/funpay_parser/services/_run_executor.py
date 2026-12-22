@@ -204,7 +204,7 @@ class RunExecutor:
             raise
         except Exception as exc:
             safe_err = sanitize_proxy_secrets(str(exc), worker_proxy)
-            logger.warning(f"[Запуск #{ctx.run_id}] Ошибка сохранения продавца #{seller_id}: {safe_err}")
+            logger.warning(f"[run #{ctx.run_id}] Failed to save seller #{seller_id}: {safe_err}")
             return await self._mark_item_failed(ctx, seller_id, error_text=safe_err)
 
         if not await self._mark_proxy_outcome(ctx, worker_proxy=worker_proxy, succeeded=True, checked_at=now_ts):
@@ -270,7 +270,7 @@ class RunExecutor:
         try:
             await asyncio.to_thread(restore_run)
         except Exception as cleanup_exc:
-            logger.error(f"Не удалось завершить аварийную очистку запуска #{ctx.run_id}: {cleanup_exc}")
+            logger.error(f"Failed to complete abort cleanup for run #{ctx.run_id}: {cleanup_exc}")
         logger.warning(log_message)
 
     async def _finish_run_after_early_abort(self, run_id: int, *, status: ScrapeRunStatus) -> None:
@@ -280,7 +280,7 @@ class RunExecutor:
                 self._runs_repo.finish_run, run_id, status=status, finished_at_utc=finished_at
             )
         except Exception as cleanup_exc:
-            logger.error(f"Не удалось завершить аварийную очистку запуска #{run_id}: {cleanup_exc}")
+            logger.error(f"Failed to complete abort cleanup for run #{run_id}: {cleanup_exc}")
 
     async def _finalize_run(self, ctx: RunExecutionContext) -> ScrapeRunResult:
         final_items = await asyncio.to_thread(self._runs_repo.list_items, ctx.run_id)
@@ -383,7 +383,7 @@ class RunExecutor:
                     ctx,
                     workers,
                     status=ScrapeRunStatus.INTERRUPTED,
-                    log_message=f"Запуск #{run_id} прерван пользователем; прогресс сохранён в SQLite.",
+                    log_message=f"Run #{run_id} interrupted by user; progress saved to SQLite.",
                 )
             else:
                 await self._finish_run_after_early_abort(run_id, status=ScrapeRunStatus.INTERRUPTED)
@@ -394,7 +394,7 @@ class RunExecutor:
                     ctx,
                     workers,
                     status=ScrapeRunStatus.FAILED,
-                    log_message=f"Запуск #{run_id} аварийно остановлен из-за ошибки: {sanitize_proxy_secrets(str(exc))}",
+                    log_message=f"Run #{run_id} aborted due to error: {sanitize_proxy_secrets(str(exc))}",
                 )
             else:
                 await self._finish_run_after_early_abort(run_id, status=ScrapeRunStatus.FAILED)

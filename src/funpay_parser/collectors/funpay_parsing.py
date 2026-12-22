@@ -123,7 +123,7 @@ def _parse_lot_anchor(
     raw_id = id_values[0].strip() if id_values else ""
     lot_id = extract_positive_int(raw_id)
     if lot_id is None:
-        logger.warning(f"[ID {seller_id}] Пропущен лот без корректного ID (href: {href})")
+        logger.warning(f"[ID {seller_id}] Skipped lot with invalid ID (href: {href})")
         return None
     if lot_id in seen_lot_ids:
         return None
@@ -133,11 +133,11 @@ def _parse_lot_anchor(
     price, currency = extract_price_and_currency(price_text)
     if currency is not None and currency != "RUB":
         logger.warning(
-            f"[ID {seller_id}] Пропущен лот с неподдерживаемой валютой {currency} (ID: {lot_id})"
+            f"[ID {seller_id}] Skipped lot with unsupported currency {currency} (lot_id={lot_id})"
         )
         return None
     if price <= 0:
-        logger.warning(f"[ID {seller_id}] Пропущен лот с некорректной ценой (ID: {lot_id})")
+        logger.warning(f"[ID {seller_id}] Skipped lot with invalid price (lot_id={lot_id})")
         return None
 
     try:
@@ -217,12 +217,12 @@ def validate_and_extract_username(soup: BeautifulSoup, seller_id: int) -> str | 
         if href_val:
             canonical_uid = extract_seller_id(str(href_val))
             if canonical_uid is not None and canonical_uid != seller_id:
-                logger.error(f"[ID {seller_id}] Несоответствие canonical ID профиля: получен {canonical_uid}.")
+                logger.error(f"[ID {seller_id}] Canonical profile ID mismatch: got {canonical_uid}.")
                 return None
 
     username_elem = soup.find("span", class_="mr4")
     if username_elem is None:
-        logger.error(f"[ID {seller_id}] Ошибка парсинга: не удалось извлечь никнейм пользователя.")
+        logger.error(f"[ID {seller_id}] Parse error: could not extract profile username.")
         return None
     return str(username_elem.text).strip()
 
@@ -233,7 +233,7 @@ def _parse_single_review(review: object, *, seller_id: int) -> tuple[ParsedRevie
     price_minor, review_currency, price_valid = _extract_review_price_minor(order_total)
     if not price_valid or (review_currency is not None and review_currency != "RUB"):
         logger.warning(
-            f"[ID {seller_id}] Неподдерживаемая валюта или некорректная цена в отзыве: "
+            f"[ID {seller_id}] Unsupported currency or invalid price in review: "
             f"{getattr(order_total, 'raw_source', order_total)!r}"
         )
         return None, True

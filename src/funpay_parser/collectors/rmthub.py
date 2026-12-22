@@ -204,7 +204,7 @@ class RmtHubCollector:
                     if parsed:
                         if proxy_url:
                             await pool.record_good(proxy_url, latency_ms)
-                        logger.info(f"Страница {page} RMTHub загружена (найдено {len(parsed)} продавцов)")
+                        logger.info(f"RMTHub page {page} fetched (sellers={len(parsed)})")
                         return parsed, None
                     err_msg = "200 OK без ссылок продавцов (капча/Cloudflare)"
                     permanent = False
@@ -215,7 +215,7 @@ class RmtHubCollector:
                     err_msg = f"HTTP {resp.status_code}"
                     permanent = False
 
-                logger.warning(f"Страница {page}: {err_msg} (попытка {attempt}/{self._attempts_per_page})")
+                logger.warning(f"RMTHub page {page}: {err_msg} (attempt {attempt}/{self._attempts_per_page})")
                 if proxy_url:
                     await pool.record_bad(proxy_url, permanent=permanent, error_text=err_msg)
                 return None, err_msg
@@ -226,7 +226,7 @@ class RmtHubCollector:
             if proxy_url:
                 await pool.record_bad(proxy_url, permanent=False, error_text=safe_err)
             logger.debug(
-                f"Ошибка при загрузке страницы {page} RMTHub (попытка {attempt}/{self._attempts_per_page}): {safe_err}"
+                f"RMTHub page {page} fetch error (attempt {attempt}/{self._attempts_per_page}): {safe_err}"
             )
             return None, safe_err
 
@@ -242,7 +242,7 @@ class RmtHubCollector:
             proxy_url = await pool.pick()
             if pool.require_proxy and proxy_url is None:
                 last_err = "Все прокси исчерпаны (fail-closed)"
-                logger.error(f"Страница {page}: {last_err}")
+                logger.error(f"RMTHub page {page}: {last_err}")
                 return [], last_err
 
             parsed, err = await self._attempt_page_fetch(page, url, proxy_url, attempt, pool)

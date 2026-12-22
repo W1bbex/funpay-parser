@@ -179,22 +179,22 @@ class FunPayScraper:
                 safe_err = sanitize_proxy_secrets(str(exc), proxy)
                 if _is_tls_error(exc):
                     logger.error(
-                        f"[ID {seller_id}] Ошибка TLS (35): Соединение с FunPay сброшено: {safe_err}"
+                        f"[ID {seller_id}] TLS error (35): connection to FunPay reset: {safe_err}"
                     )
                     return None
                 if isinstance(exc, ScraperNotFoundError) or status_code == 404:
-                    logger.warning(f"[ID {seller_id}] Пользователь не найден (404).")
+                    logger.warning(f"[ID {seller_id}] Seller profile not found (404).")
                     if raise_not_found:
                         raise ScraperNotFoundError() from exc
                     return None
                 if attempt < 1:
                     delay = 5.0 if (isinstance(exc, ScraperRateLimitError) or status_code == 429) else 2.0
                     logger.warning(
-                        f"[ID {seller_id}] Временная ошибка доступа ({safe_err}). Повтор через {delay:.0f}с..."
+                        f"[ID {seller_id}] Transient access error ({safe_err}); retrying in {delay:.0f}s."
                     )
                     await self._sleep(delay)
                     continue
-                logger.error(f"[ID {seller_id}] Ошибка доступа: {safe_err}")
+                logger.error(f"[ID {seller_id}] Access error: {safe_err}")
                 return None
         return None
 
@@ -214,8 +214,8 @@ class FunPayScraper:
 
         headers = build_profile_headers(user_agent)
         masked_p = hide_proxy_credentials(proxy) if proxy else None
-        proxy_info = f" (через прокси {masked_p})" if masked_p else " (напрямую без прокси)"
-        logger.info(f"[ID {seller_id}] Начинаем парсинг{proxy_info}...")
+        proxy_info = f" (via proxy {masked_p})" if masked_p else " (direct without proxy)"
+        logger.info(f"[ID {seller_id}] Starting scrape{proxy_info}.")
 
         html_text = await self._fetch_profile_html(
             client,
@@ -236,12 +236,12 @@ class FunPayScraper:
         try:
             initial_batch = self._reviews_parser_cls(html_text).parse()
         except Exception as exc:
-            logger.error(f"[ID {seller_id}] Ошибка разбора структуры профиля: {exc}")
+            logger.error(f"[ID {seller_id}] Failed to parse profile structure: {exc}")
             return None
 
         batch_uid = extract_positive_int(getattr(initial_batch, "user_id", None))
         if batch_uid is not None and batch_uid != seller_id:
-            logger.error(f"[ID {seller_id}] Несоответствие ID продавца в ответе: получен {batch_uid}.")
+            logger.error(f"[ID {seller_id}] Seller ID mismatch in response: got {batch_uid}.")
             return None
         actual_user_id = batch_uid if batch_uid is not None else seller_id
 
@@ -264,7 +264,7 @@ class FunPayScraper:
             limit_truncated=limit_truncated,
         )
 
-        logger.info(f"[ID {seller_id}] Готово! Собрано отзывов: {total_reviews}.")
+        logger.info(f"[ID {seller_id}] Scrape finished; reviews collected: {total_reviews}.")
         return ScrapedSeller(
             seller_id=seller_id,
             username=username,
@@ -318,10 +318,10 @@ class FunPayScraper:
                 status_code = _extract_status_code(exc)
                 safe_err = sanitize_proxy_secrets(str(exc), proxy)
                 if _is_tls_error(exc):
-                    logger.error(f"[ID {seller_id}] Ошибка TLS (35) при пагинации на стр {page}: {safe_err}")
+                    logger.error(f"[ID {seller_id}] TLS error (35) while paginating page {page}: {safe_err}")
                     return None
                 if isinstance(exc, ScraperNotFoundError) or status_code == 404:
-                    logger.warning(f"[ID {seller_id}] Страница отзывов вернула 404 на стр {page} пагинации.")
+                    logger.warning(f"[ID {seller_id}] Reviews endpoint returned 404 on page {page}.")
                     return None
                 if attempt < 3:
                     delay = float(
@@ -330,12 +330,12 @@ class FunPayScraper:
                         else (attempt + 1) * 2
                     )
                     logger.warning(
-                        f"[ID {seller_id}] Ошибка пагинации на стр {page} (попытка {attempt + 1}/4): {safe_err}"
+                        f"[ID {seller_id}] Pagination error on page {page} (attempt {attempt + 1}/4): {safe_err}"
                     )
                     await self._sleep(delay)
                 else:
                     logger.error(
-                        f"[ID {seller_id}] Исчерпаны попытки пагинации на стр {page}: {safe_err}"
+                        f"[ID {seller_id}] Pagination retries exhausted on page {page}: {safe_err}"
                     )
         return None
 
@@ -350,11 +350,11 @@ class FunPayScraper:
         try:
             next_batch = self._reviews_parser_cls(html_text).parse()
         except Exception as exc:
-            logger.error(f"[ID {seller_id}] Ошибка разбора отзывов на стр {page}: {exc}")
+            logger.error(f"[ID {seller_id}] Failed to parse reviews on page {page}: {exc}")
             return None
         next_uid = extract_positive_int(getattr(next_batch, "user_id", None))
         if next_uid is not None and next_uid != actual_user_id:
-            logger.error(f"[ID {seller_id}] На стр {page} получен чужой профиль ID {next_uid}.")
+            logger.error(f"[ID {seller_id}] Unexpected seller ID {next_uid} on reviews page {page}.")
             return None
         return next_batch
 
@@ -373,7 +373,7 @@ class FunPayScraper:
         if added == 0:
             if not limit_reached:
                 logger.warning(
-                    f"[ID {seller_id}] Страница {page} пагинации вернула 0 новых отзывов; помечаем неполной."
+                    f"[ID {seller_id}] Reviews page {page} returned 0 new reviews; marking snapshot partial."
                 )
                 return True, True
             return True, False
@@ -407,7 +407,7 @@ class FunPayScraper:
             cursor_key = str(next_id)
             if cursor_key in seen_cursors:
                 logger.warning(
-                    f"[ID {seller_id}] Обнаружен повторяющийся курсор пагинации {cursor_key!r}. Останавливаем сбор."
+                    f"[ID {seller_id}] Repeated pagination cursor {cursor_key!r} detected; stopping review fetch."
                 )
                 pagination_truncated = True
                 break
