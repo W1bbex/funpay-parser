@@ -202,22 +202,14 @@ def upsert_seller_row_from_profile(
         )
 
 
-def upsert_lots_and_snapshots(
+def _upsert_lots_table(
     cursor: sqlite3.Cursor,
     *,
     seller_id: int,
-    snapshot_id: int,
+    lot_ids: list[int],
     unique_lots: dict[int, ParsedLot],
     should_update_identity: bool,
-    snapshot_time_iso: str,
-    ingested_iso: str,
 ) -> None:
-    """Upsert lots and immutable lot_snapshots rows inside an open transaction."""
-    if not unique_lots:
-        return
-    lot_ids = list(unique_lots.keys())
-    check_lot_owners(cursor, seller_id, lot_ids)
-
     if should_update_identity:
         cursor.executemany(
             """
@@ -249,6 +241,17 @@ def upsert_lots_and_snapshots(
             [(lot_id, seller_id, unique_lots[lot_id].category_id) for lot_id in lot_ids],
         )
 
+
+def _upsert_lot_snapshots_table(
+    cursor: sqlite3.Cursor,
+    *,
+    seller_id: int,
+    snapshot_id: int,
+    lot_ids: list[int],
+    unique_lots: dict[int, ParsedLot],
+    snapshot_time_iso: str,
+    ingested_iso: str,
+) -> None:
     cursor.executemany(
         """
         INSERT INTO lot_snapshots (
@@ -284,6 +287,39 @@ def upsert_lots_and_snapshots(
             )
             for lot_id in lot_ids
         ],
+    )
+
+
+def upsert_lots_and_snapshots(
+    cursor: sqlite3.Cursor,
+    *,
+    seller_id: int,
+    snapshot_id: int,
+    unique_lots: dict[int, ParsedLot],
+    should_update_identity: bool,
+    snapshot_time_iso: str,
+    ingested_iso: str,
+) -> None:
+    """Upsert lots and immutable lot_snapshots rows inside an open transaction."""
+    if not unique_lots:
+        return
+    lot_ids = list(unique_lots.keys())
+    check_lot_owners(cursor, seller_id, lot_ids)
+    _upsert_lots_table(
+        cursor,
+        seller_id=seller_id,
+        lot_ids=lot_ids,
+        unique_lots=unique_lots,
+        should_update_identity=should_update_identity,
+    )
+    _upsert_lot_snapshots_table(
+        cursor,
+        seller_id=seller_id,
+        snapshot_id=snapshot_id,
+        lot_ids=lot_ids,
+        unique_lots=unique_lots,
+        snapshot_time_iso=snapshot_time_iso,
+        ingested_iso=ingested_iso,
     )
 
 
