@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sqlite3
 from datetime import datetime
 
 from funpay_parser.domain.models import (
@@ -13,6 +14,7 @@ from funpay_parser.domain.models import (
 )
 from funpay_parser.domain.money import normalize_currency
 from funpay_parser.domain.time_utils import ensure_utc, parse_snapshot_time, utc_now
+from funpay_parser.logging import logger
 from funpay_parser.storage.db import Database
 from funpay_parser.storage.raw_lake import RawBlob, RawLake
 from funpay_parser.storage.repositories._projection import (
@@ -51,8 +53,14 @@ class SellersRepository:
                     (source_type, content_sha256),
                 ).fetchone()
                 return row is not None
-        except Exception:
-            return False
+        except sqlite3.Error as exc:
+            logger.warning(
+                "Skipping %s raw blob cleanup for %s: reference check failed (%s)",
+                source_type,
+                content_sha256,
+                exc,
+            )
+            return True
 
     def _cleanup_orphan_blob(self, blob: RawBlob | None) -> None:
         if (

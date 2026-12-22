@@ -561,3 +561,97 @@ def test_stage2_profile_only_completeness_legacy_currency_and_disabled_scrape_lo
     usd_market = queries.get_market_analytics(currency="USD")
     assert usd_market.complete_sellers_count == 0
     assert usd_market.skipped_non_rub_sellers == 2  # 4002 (RUB) + 4003 (legacy missing currency -> RUB)
+
+
+def test_cleanup_preserves_raw_blob_when_reference_check_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    db, lake = _setup_storage(tmp_path)
+    orders_repo = OrdersRepository(db, lake)
+    sellers_repo = SellersRepository(db, lake)
+
+    order_blob = lake.save("own_orders", b"<html>orders</html>", extension="html")
+    profile_blob = lake.save("profile", b"<html>profile</html>", extension="html")
+
+    def _fail_readonly(*args: object, **kwargs: object) -> object:
+        raise sqlite3.OperationalError("simulated readonly failure")
+
+    monkeypatch.setattr(db, "connection", _fail_readonly)
+    with caplog.at_level(logging.WARNING):
+        orders_repo._cleanup_orphan_blob(order_blob)
+        sellers_repo._cleanup_orphan_blob(profile_blob)
+
+    assert order_blob.path.is_file(), "own_orders raw blob must not be deleted on sqlite3.Error"
+    assert profile_blob.path.is_file(), "profile raw blob must not be deleted on sqlite3.Error"
+    assert sum("reference check failed" in r.message for r in caplog.records) == 2
+
+    # Also verify seller repository validation branches on missing DB / bad inputs
+    missing_dir = tmp_path / "missing" / "data"
+    missing_db = Database(
+        Settings(
+            data_dir=missing_dir,
+            db_path=missing_dir / "funpay_parser.sqlite3",
+            raw_dir=missing_dir / "raw",
+            logs_dir=missing_dir / "logs",
+            proxies_file=tmp_path / "missing" / "proxies.txt",
+        )
+    )
+    missing_sellers = SellersRepository(missing_db, None)
+    assert missing_sellers.get_latest_complete_snapshot_id(1) is None
+    with pytest.raises(ValueError, match="seller_id"):
+        missing_sellers.save_scraped_seller(
+            ScrapedSeller(
+                seller_id=0,
+                username="bad",
+                collected_at_utc=datetime(2026, 12, 16, tzinfo=timezone.utc),
+                currency="RUB",
+                total_reviews=0,
+                categories=(),
+                active_lots=(),
+            )
+        )
+    with pytest.raises(ValueError, match="failed"):
+        missing_sellers.save_scraped_seller(
+            ScrapedSeller(
+                seller_id=1,
+                username="bad",
+                collected_at_utc=datetime(2026, 12, 16, tzinfo=timezone.utc),
+                currency="RUB",
+                total_reviews=0,
+                categories=(),
+                active_lots=(),
+                status=SnapshotStatus.FAILED,
+            )
+        )
+    profile = ParsedProfileHtml(
+        seller_id=1,
+        username="u",
+        status_text=None,
+        registered_at_text=None,
+        rating=None,
+        reviews_count=0,
+        observed_at_utc=datetime(2026, 12, 16, tzinfo=timezone.utc),
+        lots=(ParsedLot(lot_id=0, section_name="S", title="t", price_minor=100),),
+    )
+    with pytest.raises(RuntimeError, match="RawLake"):
+        missing_sellers.save_profile_html(profile, b"<html/>")
+    with pytest.raises(ValueError, match="lot_id"):
+        sellers_repo.save_profile_html(profile, b"<html/>")
+    with pytest.raises(ValueError, match="seller_id"):
+        sellers_repo.save_profile_html(
+            ParsedProfileHtml(
+                seller_id=0,
+                username="u",
+                status_text=None,
+                registered_at_text=None,
+                rating=None,
+                reviews_count=0,
+                observed_at_utc=datetime(2026, 12, 16, tzinfo=timezone.utc),
+                lots=(),
+            ),
+            b"<html/>",
+        )

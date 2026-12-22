@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Sequence
 
 from funpay_parser.domain.models import OrderImportResult, ParsedOwnOrder
 from funpay_parser.domain.money import normalize_currency
+from funpay_parser.logging import logger
 from funpay_parser.storage.db import Database
 from funpay_parser.storage.raw_lake import RawBlob, RawLake
 
@@ -44,8 +46,13 @@ class OrdersRepository:
                     (content_sha256,),
                 ).fetchone()
                 return row is not None
-        except Exception:
-            return False
+        except sqlite3.Error as exc:
+            logger.warning(
+                "Skipping own_orders raw blob cleanup for %s: reference check failed (%s)",
+                content_sha256,
+                exc,
+            )
+            return True
 
     def _cleanup_orphan_blob(self, blob: RawBlob | None) -> None:
         if (
