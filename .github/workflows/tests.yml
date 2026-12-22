@@ -69,6 +69,7 @@ jobs:
         import coverage
 
         floors = {
+            "collectors": 80.0,
             "domain": 85.0,
             "services": 85.0,
             "storage": 85.0,
@@ -77,22 +78,29 @@ jobs:
         root = Path.cwd().resolve()
         cov = coverage.Coverage(data_file=str(root / ".cache" / ".coverage"))
         cov.load()
-        totals = defaultdict(lambda: [0, 0])
+        totals = defaultdict(lambda: [0, 0, 0, 0])
         for fname in cov.get_data().measured_files():
             try:
                 rel = Path(fname).resolve().relative_to(root / "src" / "funpay_parser").as_posix()
             except ValueError:
                 continue
-            _, stmts, _, missing, _ = cov.analysis2(fname)
+            nums = cov._analyze(fname).numbers
             zone = rel.split("/", 1)[0] if "/" in rel else "(root)"
-            totals[zone][0] += len(stmts)
-            totals[zone][1] += len(missing)
+            totals[zone][0] += nums.n_statements
+            totals[zone][1] += nums.n_missing
+            totals[zone][2] += nums.n_branches
+            totals[zone][3] += nums.n_missing_branches
 
         failed = []
         for zone, floor in floors.items():
-            stmts, miss = totals[zone]
-            pct = 100.0 * (stmts - miss) / stmts if stmts else 100.0
-            print(f"zone {zone}: {pct:.1f}% ({stmts - miss}/{stmts}, floor {floor:.1f}%)")
+            stmts, miss, branches, miss_br = totals[zone]
+            denom = stmts + branches
+            covered = (stmts - miss) + (branches - miss_br)
+            pct = 100.0 * covered / denom if denom else 100.0
+            print(
+                f"zone {zone}: {pct:.1f}% "
+                f"(stmts {stmts - miss}/{stmts}, branches {branches - miss_br}/{branches}, floor {floor:.1f}%)"
+            )
             if pct < floor:
                 failed.append(f"{zone} ({pct:.1f}% < {floor:.1f}%)")
         if failed:

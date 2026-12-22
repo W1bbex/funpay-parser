@@ -40,7 +40,6 @@ funpay_parser = ["py.typed", "storage/migrations/*.sql"]
 
 [tool.pytest.ini_options]
 addopts = "-q -p no:cacheprovider"
-cache_dir = ".cache/pytest"
 pythonpath = ["src"]
 norecursedirs = [".git", ".venv", ".cache"]
 testpaths = ["tests"]
@@ -88,7 +87,7 @@ cache_dir = ".cache/mypy"
 
 [tool.coverage.run]
 data_file = ".cache/.coverage"
-branch = false
+branch = true
 omit = ["*/__main__.py"]
 
 [tool.coverage.report]

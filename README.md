@@ -138,7 +138,8 @@ funpay-parser proxies --calibrate
 ```powershell
 .\.venv\Scripts\python.exe -m ruff check .
 .\.venv\Scripts\python.exe -m mypy --strict src/funpay_parser
-.\.venv\Scripts\python.exe -m pytest --cov=funpay_parser --cov-fail-under=82
+.\.venv\Scripts\python.exe -m mypy src/ main.py
+.\.venv\Scripts\python.exe -m pytest --cov=funpay_parser --cov-fail-under=85
 ```
 
 ---
