@@ -9,7 +9,6 @@ import time
 from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
-from unittest.mock import AsyncMock
 
 import pytest
 from rich.console import Console
@@ -180,23 +179,28 @@ def test_renderers_and_menu_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyP
     )
     services.db.init_schema()
 
-    m1 = AsyncMock()
-    m2 = AsyncMock()
-    m3 = AsyncMock()
-    m4 = AsyncMock()
-    monkeypatch.setattr(tui_menu, "run_full_scrape_view", m1)
-    monkeypatch.setattr(tui_menu, "run_market_analytics_view", m2)
-    monkeypatch.setattr(tui_menu, "run_single_seller_view", m3)
-    monkeypatch.setattr(tui_menu, "run_proxy_manager_view", m4)
+    calls: list[str] = []
+
+    def _make_view(name: str) -> object:
+        async def _view(*_args: object, **_kwargs: object) -> None:
+            calls.append(name)
+
+        return _view
+
+    monkeypatch.setattr(tui_menu, "run_full_scrape_view", _make_view("full"))
+    monkeypatch.setattr(tui_menu, "run_market_analytics_view", _make_view("market"))
+    monkeypatch.setattr(tui_menu, "run_single_seller_view", _make_view("seller"))
+    monkeypatch.setattr(tui_menu, "run_proxy_manager_view", _make_view("proxy"))
 
     choices = iter(["1", "2", "3", "4", "0"])
-    monkeypatch.setattr(tui_menu, "async_prompt", AsyncMock(side_effect=lambda *a, **kw: next(choices)))
+
+    async def _fake_prompt(*_args: object, **_kwargs: object) -> str:
+        return next(choices)
+
+    monkeypatch.setattr(tui_menu, "async_prompt", _fake_prompt)
     asyncio.run(tui_menu.run_main_menu_async(services, target_console=con, clear_screen=False))
 
-    m1.assert_awaited_once()
-    m2.assert_awaited_once()
-    m3.assert_awaited_once()
-    m4.assert_awaited_once()
+    assert calls == ["full", "market", "seller", "proxy"]
 
 
 def test_tui_no_reviews_snapshot_status_and_strict_reprompt_and_fresh_limited_card(tmp_path: Path) -> None:
